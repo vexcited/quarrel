@@ -27,6 +27,6 @@
   <key>NSMicrophoneUsageDescription</key>
   <string>Quarrel sends your voice to the calls you join.</string>
   <key>NSCameraUsageDescription</key>
-  <string>Quarrel shows you what your camera sees.</string>
+  <string>Quarrel shows you what your camera sees and sends it to the calls you turn it on in.</string>
 </dict>
 </plist>

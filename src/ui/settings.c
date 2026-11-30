@@ -115,7 +115,7 @@ static void open_page(App *app, SettingsPage page) {
   if (app->settings_page == SETTINGS_VOICE && page != SETTINGS_VOICE) {
     app->settings_select = -1;
     mictest_stop();
-    camera_stop();
+    camera_rest(app);
   }
 
   app->settings_page = page;
@@ -836,7 +836,9 @@ static void camera_preview(App *app, float wide) {
 
       div(absolute, left(0), top(px(tall - ROW - 12)), w(full), flex,
           justify_center) {
-        if (video_button(app, id("video-stop"), "Stop Video")) {
+        // a call that films keeps the camera.
+        if (!app->filming &&
+            video_button(app, id("video-stop"), "Stop Video")) {
           camera_stop();
         }
       }
@@ -1067,7 +1069,7 @@ static void close_settings(App *app) {
   app->settings_select = -1;
   form_dropdown_close(&sound_menu);
   mictest_stop();
-  camera_stop();
+  camera_rest(app);
 }
 
 void settings_dialog(App *app) {

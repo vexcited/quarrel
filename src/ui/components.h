@@ -70,9 +70,20 @@ void voice_switch_dialog(App *app);
 // the calls that ring any account, each with who calls and a button to
 // decline and one to answer, over whatever the window shows.
 void call_cards(App *app);
-// the call of a voice channel in place of its chat: who is in it, and the
-// microphone, the camera and the way out under them.
+// the call of a voice channel in place of its chat: who is in it with what
+// their cameras film and the screens they share, and the microphone, the
+// camera, the share and the way out under them.
 void voice_stage(App *app, Channel *c);
+// turns the camera on or off in the account's call.
+void stage_film(App *app, bool on);
+// shares a screen in the account's call, which the system asks for, or
+// stops sharing it.
+void stage_share(App *app);
+// stops the camera once its call is over or the system refused it, and has
+// it follow the one picked. every frame.
+void stage_follow(App *app);
+// stops the camera, unless a call films with it.
+void camera_rest(App *app);
 // takes the machine's devices into `app->devices`, as a menu of them opens.
 void devices_list(App *app);
 // takes them again once one came or went. for every frame that shows them.

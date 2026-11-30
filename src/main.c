@@ -17,6 +17,7 @@
 #include "ui/media.h"
 #include "ui/server.h"
 #include "ui/widgets.h"
+#include "voice/picture.h"
 
 #define SIDEBAR_KEY "sidebar_width"
 
@@ -246,6 +247,7 @@ static void frame(void *ctx, civue_ui *ui) {
 
   media_sweep(app);
   gif_players_sweep(app);
+  stage_follow(app);
 
   if (app->covers_buttons != app->buttons_hidden) {
     app->buttons_hidden = app->covers_buttons;
@@ -267,10 +269,11 @@ static void on_change(void) {
   cues_follow();
 }
 
-static civue_app make([[maybe_unused]] civue_ui *ui, void *arg) {
+static civue_app make(civue_ui *ui, void *arg) {
   App *app = arg;
 
   platform_stay_responsive();
+  pictures_start(ui->gfx, civue_window_wake);
   app->images = images_new();
   app->roster = roster_new(&(SessionOptions){
     .on_change = on_change,

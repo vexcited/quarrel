@@ -5,6 +5,7 @@
 #include <civue/dsl.h>
 
 #include "alerts.h"
+#include "discord/live.h"
 #include "forms.h"
 #include "voice/devices.h"
 #include "voice/voice.h"
@@ -48,6 +49,10 @@ static void voice_member(App *app, const Channel *c, const VoiceState *v) {
     text(store_display_name(store, c->guild_id, v->user_id), flex_1, min_w(0),
          truncate, text_size(px(14)), line_height(px(18)),
          text_color(speaking ? k->strong : k->subtle));
+
+    if (v->video) {
+      glyph(CIVUE_ICON(mingcute, camcorder_fill), 14, k->faint);
+    }
 
     if (v->streaming) {
       glyph(CIVUE_ICON(mingcute, monitor_fill), 14, k->faint);
@@ -196,6 +201,26 @@ void voice_panel(App *app) {
                        s->voice_deaf ? "Undeafen" : "Deafen", s->voice_deaf,
                        k->critical_text)) {
         session_voice_deafen(s, !s->voice_deaf);
+      }
+
+      if (live) {
+        bool sharing = session_sharing(s);
+
+        if (panel_button(app, id("voice-camera"),
+                         s->voice_video
+                           ? CIVUE_ICON(mingcute, camcorder_fill)
+                           : CIVUE_ICON(mingcute, camcorder_off_fill),
+                         s->voice_video ? "Turn Off Camera" : "Turn On Camera",
+                         s->voice_video, k->positive)) {
+          stage_film(app, !s->voice_video);
+        }
+
+        if (panel_button(app, id("voice-share"),
+                         CIVUE_ICON(mingcute, monitor_fill),
+                         sharing ? "Stop Sharing" : "Share Your Screen",
+                         sharing, k->positive)) {
+          stage_share(app);
+        }
       }
 
       if (panel_button(app, id("voice-leave"), CIVUE_ICON(mingcute, phone_off_fill),

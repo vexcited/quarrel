@@ -124,6 +124,7 @@ typedef enum : uint8_t {
   POPOVER_FORWARD,
   POPOVER_VOICE_SOUND,
   POPOVER_VOICE_CAMERA,
+  POPOVER_VOICE_SHARE,
   // the menus of the microphone and of the sound on the account's panel.
   POPOVER_AUDIO_INPUT,
   POPOVER_AUDIO_OUTPUT,
@@ -416,6 +417,17 @@ typedef struct {
 
   // the voice channel asked for while in a call in another, 0 for none.
   Snowflake voice_switch;
+  // whose tile the call shows large, 0 for all of them the same, and
+  // whether it is the screen they share rather than them.
+  Snowflake stage_focus;
+  bool stage_focus_screen;
+  // how a screen is shared: how tall and how many pictures a second at
+  // most, 0 for what discord gives everyone, and without what it plays.
+  uint16_t share_tall;
+  uint8_t share_fps;
+  bool share_quiet;
+  // the camera runs for a call rather than for the settings' preview.
+  bool filming;
 
   // the settings: the part of their page the sidebar points at, the kind
   // whose list of devices is open under its box, -1 for none, and that box.
