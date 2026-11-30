@@ -154,6 +154,7 @@ set(QUARREL_DARWIN_SOURCES
   src/platform/darwin/pending.m
   src/platform/darwin/picture.m
   src/platform/darwin/qr.m
+  src/platform/darwin/screen.m
   src/platform/darwin/storage.m
   src/platform/darwin/system.m
   src/platform/darwin/timer.m
@@ -167,6 +168,7 @@ set(QUARREL_LINUX_SOURCES
   src/platform/linux/memory.c
   src/platform/linux/notify.c
   src/platform/linux/pipe.c
+  src/platform/linux/screen.c
   src/platform/linux/storage.c
   src/platform/linux/system.c
   src/platform/linux/websocket.c
@@ -180,6 +182,7 @@ set(QUARREL_WINDOWS_SOURCES
   src/platform/windows/loop.c
   src/platform/windows/notify.c
   src/platform/windows/posix.c
+  src/platform/windows/screen.c
   src/platform/windows/storage.c
   src/platform/windows/system.c
   src/platform/windows/websocket.c
@@ -199,7 +202,7 @@ if(APPLE)
     "-framework CoreAudio" "-framework CoreMedia" "-framework CoreVideo"
     "-framework Metal" "-framework AppKit" "-framework Network"
     "-framework UserNotifications" "-framework VideoToolbox"
-    "-framework Accelerate" z)
+    "-framework ScreenCaptureKit" "-framework Accelerate" z)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(PkgConfig REQUIRED)
   find_package(CURL REQUIRED)
@@ -212,9 +215,9 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(quarrel_core PUBLIC
     PkgConfig::QUARREL_LINUX CURL::libcurl z)
 
-  # h.264 for video calls.
+  # h.264 for video calls, and the file descriptors the screen portal hands.
   pkg_check_modules(QUARREL_VIDEO REQUIRED IMPORTED_TARGET
-    libavcodec libavutil)
+    libavcodec libavutil gio-unix-2.0)
   target_link_libraries(quarrel_core PUBLIC PkgConfig::QUARREL_VIDEO)
 
   pkg_check_modules(QUARREL_TURBOJPEG IMPORTED_TARGET libturbojpeg)
@@ -239,7 +242,8 @@ elseif(WIN32)
     "$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows/posix.h>")
   target_link_libraries(quarrel_core PUBLIC
     CURL::libcurl z ws2_32 advapi32 crypt32 bcrypt cfgmgr32 user32 shell32
-    ole32 oleaut32 uuid runtimeobject avrt mfplat mf mfreadwrite mfuuid)
+    ole32 oleaut32 uuid runtimeobject avrt mfplat mf mfreadwrite mfuuid
+    d3d11 dwmapi mmdevapi)
 else()
   message(FATAL_ERROR "Quarrel runs on macOS, Linux and Windows")
 endif()
