@@ -141,6 +141,7 @@ set(QUARREL_CORE_SOURCES
   src/voice/denoise.c
   src/voice/devices.c
   src/voice/frame.c
+  src/voice/h264.c
   src/voice/mictest.c
   src/voice/rtp.c
   src/voice/voice.c)
@@ -148,6 +149,7 @@ set(QUARREL_CORE_SOURCES
 set(QUARREL_DARWIN_SOURCES
   src/platform/darwin/audio.m
   src/platform/darwin/camera.m
+  src/platform/darwin/codec.m
   src/platform/darwin/notify.m
   src/platform/darwin/pending.m
   src/platform/darwin/picture.m
@@ -160,6 +162,7 @@ set(QUARREL_DARWIN_SOURCES
 set(QUARREL_LINUX_SOURCES
   src/platform/linux/audio.c
   src/platform/linux/camera.c
+  src/platform/linux/codec.c
   src/platform/linux/loop.c
   src/platform/linux/memory.c
   src/platform/linux/notify.c
@@ -173,6 +176,7 @@ set(QUARREL_LINUX_SOURCES
 set(QUARREL_WINDOWS_SOURCES
   src/platform/windows/audio.c
   src/platform/windows/camera.c
+  src/platform/windows/codec.c
   src/platform/windows/loop.c
   src/platform/windows/notify.c
   src/platform/windows/posix.c
@@ -194,7 +198,8 @@ if(APPLE)
     "-framework AudioToolbox" "-framework AVFoundation"
     "-framework CoreAudio" "-framework CoreMedia" "-framework CoreVideo"
     "-framework Metal" "-framework AppKit" "-framework Network"
-    "-framework UserNotifications" z)
+    "-framework UserNotifications" "-framework VideoToolbox"
+    "-framework Accelerate" z)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(PkgConfig REQUIRED)
   find_package(CURL REQUIRED)
@@ -206,6 +211,11 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_definitions(quarrel_core PRIVATE _GNU_SOURCE)
   target_link_libraries(quarrel_core PUBLIC
     PkgConfig::QUARREL_LINUX CURL::libcurl z)
+
+  # h.264 for video calls.
+  pkg_check_modules(QUARREL_VIDEO REQUIRED IMPORTED_TARGET
+    libavcodec libavutil)
+  target_link_libraries(quarrel_core PUBLIC PkgConfig::QUARREL_VIDEO)
 
   pkg_check_modules(QUARREL_TURBOJPEG IMPORTED_TARGET libturbojpeg)
 
