@@ -79,9 +79,23 @@ bool gateway_update_presence(Gateway *g, const char *status, bool afk);
 // joins the voice channel, moves to it, or leaves voice with a
 // `channel_id` of 0. `guild_id` is 0 for a call in a private channel.
 // discord answers a join with VOICE_STATE_UPDATE, which names the session,
-// and VOICE_SERVER_UPDATE, which tells where to connect.
+// and VOICE_SERVER_UPDATE, which tells where to connect. `video` says the
+// account's camera is on in the call.
 bool gateway_voice_state(Gateway *g, Snowflake guild_id, Snowflake channel_id,
-                         bool mute, bool deaf);
+                         bool mute, bool deaf, bool video);
+// shares a screen in the voice channel the account is in. discord answers
+// with STREAM_CREATE, which names the stream and its server's ids, and
+// STREAM_SERVER_UPDATE, which tells where to connect.
+bool gateway_stream_create(Gateway *g, Snowflake guild_id,
+                           Snowflake channel_id);
+// a stream is named by its key: `guild:<guild>:<channel>:<owner>`, or
+// `call:<channel>:<owner>` in a private channel. watching one is answered
+// as creating one is, or with a STREAM_DELETE that says why not. deleting
+// one stops watching it, and ends it when it is the account's own.
+bool gateway_stream_watch(Gateway *g, const char *key);
+bool gateway_stream_delete(Gateway *g, const char *key);
+// the account's own stream stops or goes on for who watches it.
+bool gateway_stream_pause(Gateway *g, const char *key, bool paused);
 // the session's id, null before the first READY.
 [[gnu::pure]] const char *gateway_session_id(const Gateway *g);
 

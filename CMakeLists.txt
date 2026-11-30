@@ -127,6 +127,7 @@ set(QUARREL_CORE_SOURCES
   src/discord/fakestickers.c
   src/discord/gateway.c
   src/discord/gifs.c
+  src/discord/live.c
   src/discord/markdown.c
   src/discord/permissions.c
   src/discord/remote_auth.c

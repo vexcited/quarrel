@@ -942,6 +942,7 @@ void store_put_voice_state(Store *s, const cima_json *state,
     .guild_id = guild_id,
     .channel_id = channel_id,
     .streaming = json_get_coerce(state, "self_stream", false),
+    .video = json_get_coerce(state, "self_video", false),
     .muted = json_get_coerce(state, "self_mute", false) ||
              json_get_coerce(state, "mute", false),
     .deafened = json_get_coerce(state, "self_deaf", false) ||

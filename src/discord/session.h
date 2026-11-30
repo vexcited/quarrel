@@ -434,6 +434,10 @@ struct Session {
   uint32_t voice_moves;
   // why discord did not open the call, null when it did or may still.
   char *voice_error;
+  // the call sends the account's camera, see session_video.
+  bool voice_video;
+  // the screens shared in the call, see discord/live.h.
+  struct Live *live;
   // the forum the ui shows, see session_forum_query.
   SessionForum forum;
   // the post session_create_post made: on its way, why it failed, or its
@@ -904,5 +908,12 @@ void session_voice_leave(Session *s);
 // sends nothing either, as discord has it.
 void session_voice_mute(Session *s, bool mute);
 void session_voice_deafen(Session *s, bool deaf);
+// sends what the camera films in the call, once it is connected. the
+// camera itself is started and stopped by whoever draws it, see
+// voice/camera.h: `voice_video` goes back to false when the call ends.
+void session_video(Session *s, bool on);
+// the session whose call the camera films for, null for none: there is one
+// camera for all the accounts.
+[[gnu::pure]] Session *session_filming(void);
 
 #endif

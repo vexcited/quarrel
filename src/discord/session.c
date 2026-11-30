@@ -14,6 +14,7 @@
 #include "discord/emoji.h"
 #include "discord/expressions.h"
 #include "discord/gateway.h"
+#include "discord/live.h"
 #include "discord/markdown.h"
 #include "discord/remote_auth.h"
 #include "discord/settings_proto.h"
@@ -21,6 +22,7 @@
 #include "discord/templates.h"
 #include "http.h"
 #include "platform/platform.h"
+#include "voice/camera.h"
 #include "voice/voice.h"
 
 // the keychain holds one token per account, under "token:" and its id. the
@@ -611,14 +613,37 @@ constexpr double VOICE_SETTLE = 3;
 static void voice_tell(Session *s, Snowflake channel_id) {
   if (gateway_ready(s)) {
     gateway_voice_state(s->gateway, s->voice_guild_id, channel_id,
-                        s->voice_mute || s->voice_deaf, s->voice_deaf);
+                        s->voice_mute || s->voice_deaf, s->voice_deaf,
+                        s->voice_video && channel_id != 0);
   }
+}
+
+// the session whose call the camera's frames go to: there is one camera.
+static Session *filming;
+
+static void on_filmed(void *ctx, const VideoFrame *f) {
+  voice_video_frame(ctx, f);
+}
+
+static void video_off(Session *s) {
+  if (filming == s) {
+    camera_tap(nullptr, nullptr);
+    filming = nullptr;
+  }
+
+  if (s->voice_video && s->voice != nullptr) {
+    voice_video_stop(s->voice);
+  }
+
+  s->voice_video = false;
 }
 
 // lets go of the call, the gateway not being told.
 static void voice_reset(Session *s) {
   platform_timer_cancel(s->voice_timer);
   s->voice_timer = nullptr;
+  live_reset(s);
+  video_off(s);
 
   if (s->voice != nullptr) {
     voice_disconnect(s->voice);
@@ -725,6 +750,8 @@ static void on_voice_state(Session *s, const cima_json *d) {
 
   // someone moved the account to another channel.
   if (channel_id != s->voice_channel_id) {
+    // the screens shared were the other channel's.
+    live_reset(s);
     s->voice_channel_id = channel_id;
     s->voice_moves++;
     s->voice_live = false;
@@ -933,6 +960,44 @@ void session_voice_deafen(Session *s, bool deaf) {
   voice_apply(s);
 }
 
+Session *session_filming(void) {
+  return filming;
+}
+
+void session_video(Session *s, bool on) {
+  on &= s->voice != nullptr && s->voice_channel_id != 0 &&
+        s->voice_error == nullptr;
+
+  if (s->voice_video == on) {
+    return;
+  }
+
+  if (on) {
+    // what a camera gives at most, at the pace it films.
+    VideoSending how = {
+      .most_wide = 1280,
+      .most_tall = 720,
+      .fps = 30,
+      .bitrate = video_bitrate(1280, 720, 30),
+    };
+
+    if (filming != nullptr && filming != s) {
+      session_video(filming, false);
+    }
+
+    filming = s;
+    s->voice_video = true;
+    voice_video_start(s->voice, &how);
+    camera_tap(on_filmed, s->voice);
+  }
+  else {
+    video_off(s);
+  }
+
+  voice_tell(s, s->voice_channel_id);
+  changed(s);
+}
+
 /* ========================================================================== */
 /* the last READY of an account, kept in the user's caches as discord wrote   */
 /* it, and played back into the store at the next launch so that the ui has   */
@@ -1087,6 +1152,9 @@ static void on_dispatch(void *ctx, const char *type, const cima_json *data) {
   else if (strcmp(type, "CALL_CREATE") == 0) {
     ring_try(s);
   }
+  else {
+    live_dispatch(s, type, data);
+  }
 
   if (strcmp(type, "READY") == 0) {
     // the client asks who the user is close to once it is ready. a new
@@ -1151,6 +1219,8 @@ static void on_status(void *ctx, GatewayStatus status) {
       fetch_bookmark_ids(s);
 
       if (s->voice_rejoin) {
+        // the streams were this session's of the gateway: they are gone.
+        live_reset(s);
         s->voice_rejoin = s->voice_stated = s->voice_live = false;
         wipe(&s->voice_token);
         str_set(&s->voice_endpoint, nullptr);
@@ -1862,6 +1932,7 @@ static void session_free(Session *s) {
 
   qr_stop(s);
   voice_reset(s);
+  live_free(s);
   voice_free(s->voice);
   gateway_free(s->gateway);
   api_free(s->api);

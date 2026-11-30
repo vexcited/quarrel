@@ -54,6 +54,10 @@ enum {
   OP_INVALID_SESSION = 9,
   OP_HELLO = 10,
   OP_HEARTBEAT_ACK = 11,
+  OP_STREAM_CREATE = 18,
+  OP_STREAM_DELETE = 19,
+  OP_STREAM_WATCH = 20,
+  OP_STREAM_SET_PAUSED = 22,
   OP_REQUEST_FORUM_UNREADS = 28,
   OP_GUILD_SUBSCRIPTIONS_BULK = 37,
 };
@@ -756,7 +760,7 @@ bool gateway_update_presence(Gateway *g, const char *status, bool afk) {
 }
 
 bool gateway_voice_state(Gateway *g, Snowflake guild_id, Snowflake channel_id,
-                         bool mute, bool deaf) {
+                         bool mute, bool deaf, bool video) {
   if (g->status != GATEWAY_READY) {
     return false;
   }
@@ -785,10 +789,71 @@ bool gateway_voice_state(Gateway *g, Snowflake guild_id, Snowflake channel_id,
 
   json_key(&w, "self_mute"), cima_json_write_bool(&w, mute);
   json_key(&w, "self_deaf"), cima_json_write_bool(&w, deaf);
-  json_field(&w, "self_video", false);
+  json_key(&w, "self_video"), cima_json_write_bool(&w, video);
   json_end_object(&w);
   json_end_object(&w);
   return send_payload(g, &w);
+}
+
+bool gateway_stream_create(Gateway *g, Snowflake guild_id,
+                           Snowflake channel_id) {
+  if (g->status != GATEWAY_READY) {
+    return false;
+  }
+
+  cima_json_writer w = {};
+
+  begin_payload(&w, OP_STREAM_CREATE);
+  json_begin_object(&w);
+  json_field(&w, "type", guild_id != 0 ? "guild" : "call");
+  json_key(&w, "guild_id");
+
+  if (guild_id != 0) {
+    snowflake_write(&w, guild_id);
+  }
+  else {
+    cima_json_write_null(&w);
+  }
+
+  json_key(&w, "channel_id"), snowflake_write(&w, channel_id);
+  json_key(&w, "preferred_region"), cima_json_write_null(&w);
+  json_end_object(&w);
+  json_end_object(&w);
+  return send_payload(g, &w);
+}
+
+// the three commands that name a stream and little else.
+static bool send_stream(Gateway *g, int op, const char *key,
+                        const bool *paused) {
+  if (g->status != GATEWAY_READY) {
+    return false;
+  }
+
+  cima_json_writer w = {};
+
+  begin_payload(&w, op);
+  json_begin_object(&w);
+  json_field(&w, "stream_key", key);
+
+  if (paused != nullptr) {
+    json_key(&w, "paused"), cima_json_write_bool(&w, *paused);
+  }
+
+  json_end_object(&w);
+  json_end_object(&w);
+  return send_payload(g, &w);
+}
+
+bool gateway_stream_watch(Gateway *g, const char *key) {
+  return send_stream(g, OP_STREAM_WATCH, key, nullptr);
+}
+
+bool gateway_stream_delete(Gateway *g, const char *key) {
+  return send_stream(g, OP_STREAM_DELETE, key, nullptr);
+}
+
+bool gateway_stream_pause(Gateway *g, const char *key, bool paused) {
+  return send_stream(g, OP_STREAM_SET_PAUSED, key, &paused);
 }
 
 const char *gateway_session_id(const Gateway *g) {

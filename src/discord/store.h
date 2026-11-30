@@ -85,8 +85,8 @@ typedef struct {
   Snowflake user_id;
   // 0 for a call in a private channel.
   Snowflake guild_id, channel_id;
-  // sharing their screen.
-  bool streaming;
+  // sharing their screen, and filming with their camera.
+  bool streaming, video;
   // by their own doing or by the guild's.
   bool muted, deafened;
 } VoiceState;
