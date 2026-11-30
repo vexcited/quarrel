@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef QUARREL_TURBOJPEG
 #include <turbojpeg.h>
@@ -16,6 +17,13 @@
 
 // what a call films at, as on macOS.
 constexpr uint32_t WIDE = 1280, TALL = 720;
+
+// a picture as rgba, mirrored, as the window draws it.
+typedef struct {
+  uint8_t *pixels;
+  size_t cap;
+  uint32_t width, height;
+} Canvas;
 
 static struct {
   // on the main thread.
@@ -35,14 +43,18 @@ static struct {
 #ifdef QUARREL_TURBOJPEG
   tjhandle jpeg;
 #endif
+  // who gets every picture, for a call to send.
+  void (*tap)(void *ctx, const VideoFrame *f);
+  void *tap_ctx;
+  // what the tap is handed while the main thread holds the other picture,
+  // when the camera's own format is none a frame can say.
+  Canvas sent;
 
   // a picture waits for the main thread, the ones after it are dropped: the
   // loop's thread writes it while `waiting` is false, the main thread reads
   // it while it is true.
   atomic_bool waiting;
-  uint8_t *pixels;
-  size_t cap;
-  uint32_t picture_width, picture_height;
+  Canvas shown;
 } C;
 
 static uint8_t clamp(int v) {
@@ -65,11 +77,12 @@ static uint8_t *mirrored(uint8_t *row, uint32_t width, uint32_t x) {
   return row + (size_t)(width - 1 - x) * 4;
 }
 
-static void from_packed_yuv(const uint8_t *src, uint32_t stride, uint32_t w,
-                            uint32_t h, int y0, int u, int y1, int v) {
+static void from_packed_yuv(uint8_t *to, const uint8_t *src, uint32_t stride,
+                            uint32_t w, uint32_t h, int y0, int u, int y1,
+                            int v) {
   for (uint32_t row = 0; row < h; row++) {
     const uint8_t *s = src + (size_t)row * stride;
-    uint8_t *out = C.pixels + (size_t)row * w * 4;
+    uint8_t *out = to + (size_t)row * w * 4;
 
     for (uint32_t x = 0; x + 1 < w; x += 2, s += 4) {
       yuv(mirrored(out, w, x), s[y0], s[u], s[v]);
@@ -78,7 +91,7 @@ static void from_packed_yuv(const uint8_t *src, uint32_t stride, uint32_t w,
   }
 }
 
-static void from_planar_yuv(const uint8_t *ys, uint32_t ystride,
+static void from_planar_yuv(uint8_t *to, const uint8_t *ys, uint32_t ystride,
                             const uint8_t *us, const uint8_t *vs,
                             uint32_t cstride, uint32_t step, uint32_t w,
                             uint32_t h) {
@@ -86,7 +99,7 @@ static void from_planar_yuv(const uint8_t *ys, uint32_t ystride,
     const uint8_t *y = ys + (size_t)row * ystride;
     const uint8_t *u = us + (size_t)(row / 2) * cstride;
     const uint8_t *v = vs + (size_t)(row / 2) * cstride;
-    uint8_t *out = C.pixels + (size_t)row * w * 4;
+    uint8_t *out = to + (size_t)row * w * 4;
 
     for (uint32_t x = 0; x < w; x++) {
       yuv(mirrored(out, w, x), y[x], u[x / 2 * step], v[x / 2 * step]);
@@ -94,11 +107,12 @@ static void from_planar_yuv(const uint8_t *ys, uint32_t ystride,
   }
 }
 
-static void from_rgb(const uint8_t *src, uint32_t stride, uint32_t w,
-                     uint32_t h, uint32_t size, int r, int g, int b) {
+static void from_rgb(uint8_t *to, const uint8_t *src, uint32_t stride,
+                     uint32_t w, uint32_t h, uint32_t size, int r, int g,
+                     int b) {
   for (uint32_t row = 0; row < h; row++) {
     const uint8_t *s = src + (size_t)row * stride;
-    uint8_t *out = C.pixels + (size_t)row * w * 4;
+    uint8_t *out = to + (size_t)row * w * 4;
 
     for (uint32_t x = 0; x < w; x++, s += size) {
       uint8_t *p = mirrored(out, w, x);
@@ -111,9 +125,9 @@ static void from_rgb(const uint8_t *src, uint32_t stride, uint32_t w,
   }
 }
 
-static void mirror_rows(uint32_t w, uint32_t h) {
+static void mirror_rows(uint8_t *pixels, uint32_t w, uint32_t h) {
   for (uint32_t row = 0; row < h; row++) {
-    uint32_t *p = (uint32_t *)(C.pixels + (size_t)row * w * 4);
+    uint32_t *p = (uint32_t *)(pixels + (size_t)row * w * 4);
 
     for (uint32_t a = 0, b = w - 1; a < b; a++, b--) {
       uint32_t swap = p[a];
@@ -124,22 +138,22 @@ static void mirror_rows(uint32_t w, uint32_t h) {
   }
 }
 
-static bool room_for(uint32_t w, uint32_t h) {
+static bool room_for(Canvas *to, uint32_t w, uint32_t h) {
   size_t need = (size_t)w * h * 4;
 
-  if (need > C.cap) {
-    uint8_t *grown = realloc(C.pixels, need);
+  if (need > to->cap) {
+    uint8_t *grown = realloc(to->pixels, need);
 
     if (grown == nullptr) {
       return false;
     }
 
-    C.pixels = grown;
-    C.cap = need;
+    to->pixels = grown;
+    to->cap = need;
   }
 
-  C.picture_width = w;
-  C.picture_height = h;
+  to->width = w;
+  to->height = h;
   return true;
 }
 
@@ -156,7 +170,7 @@ static const uint8_t *plane(const struct spa_buffer *b, uint32_t i,
 }
 
 #ifdef QUARREL_TURBOJPEG
-static bool from_jpeg(const struct spa_buffer *b) {
+static bool from_jpeg(const struct spa_buffer *b, Canvas *to) {
   uint32_t ignored;
   const uint8_t *jpeg = plane(b, 0, &ignored);
   size_t size = b->datas[0].chunk->size;
@@ -176,46 +190,52 @@ static bool from_jpeg(const struct spa_buffer *b) {
   int w = tj3Get(C.jpeg, TJPARAM_JPEGWIDTH);
   int h = tj3Get(C.jpeg, TJPARAM_JPEGHEIGHT);
 
-  if (w <= 0 || h <= 0 || !room_for((uint32_t)w, (uint32_t)h) ||
-      tj3Decompress8(C.jpeg, jpeg, size, C.pixels, w * 4, TJPF_RGBA) != 0) {
+  if (w <= 0 || h <= 0 || !room_for(to, (uint32_t)w, (uint32_t)h) ||
+      tj3Decompress8(C.jpeg, jpeg, size, to->pixels, w * 4, TJPF_RGBA) != 0) {
     return false;
   }
 
-  mirror_rows((uint32_t)w, (uint32_t)h);
+  mirror_rows(to->pixels, (uint32_t)w, (uint32_t)h);
   return true;
 }
 #endif
 
-// the picture as premultiplied rgba, mirrored, into the pixels.
-static bool convert(const struct spa_buffer *b) {
-#ifdef QUARREL_TURBOJPEG
-  if (C.format.media_subtype == SPA_MEDIA_SUBTYPE_mjpg) {
-    return from_jpeg(b);
-  }
-#endif
+// where the planes of a raw picture are in its buffer.
+typedef struct {
+  enum spa_video_format format;
+  uint32_t width, height;
+  const uint8_t *first, *second, *third;
+  uint32_t stride, chroma_stride;
+} Raw;
 
+static bool raw_of(const struct spa_buffer *b, Raw *raw) {
   if (C.format.media_subtype != SPA_MEDIA_SUBTYPE_raw) {
     return false;
   }
 
+  enum spa_video_format f = C.format.info.raw.format;
   uint32_t w = C.format.info.raw.size.width & ~1u;
   uint32_t h = C.format.info.raw.size.height & ~1u;
-  uint32_t stride = 0;
+  uint32_t stride = 0, cstride = 0;
   const uint8_t *src = plane(b, 0, &stride);
+  const uint8_t *second = nullptr, *third = nullptr;
+  bool planar = f == SPA_VIDEO_FORMAT_NV12 || f == SPA_VIDEO_FORMAT_I420 ||
+                f == SPA_VIDEO_FORMAT_YV12;
+  bool paired = f == SPA_VIDEO_FORMAT_YUY2 || f == SPA_VIDEO_FORMAT_UYVY;
+  bool three = f == SPA_VIDEO_FORMAT_RGB || f == SPA_VIDEO_FORMAT_BGR;
 
-  if (src == nullptr || w == 0 || h == 0 || !room_for(w, h)) {
+  if (src == nullptr || w == 0 || h == 0) {
     return false;
   }
 
+  // a camera that says nothing packs its rows.
+  stride = stride   ? stride
+           : planar ? w
+           : paired ? w * 2
+           : three  ? w * 3
+                    : w * 4;
+
   // planes that come in one buffer follow each other.
-  uint32_t cstride = 0;
-  const uint8_t *second = nullptr, *third = nullptr;
-  enum spa_video_format f = C.format.info.raw.format;
-  bool planar = f == SPA_VIDEO_FORMAT_NV12 || f == SPA_VIDEO_FORMAT_I420 ||
-                f == SPA_VIDEO_FORMAT_YV12;
-
-  stride = stride ? stride : planar ? w : 0;
-
   if (planar && b->n_datas >= 2) {
     second = plane(b, 1, &cstride);
     third = b->n_datas >= 3 ? plane(b, 2, &cstride) : nullptr;
@@ -228,47 +248,123 @@ static bool convert(const struct spa_buffer *b) {
 
   cstride = cstride ? cstride : f == SPA_VIDEO_FORMAT_NV12 ? w : w / 2;
 
-  switch (f) {
+  if (planar &&
+      (second == nullptr || (f != SPA_VIDEO_FORMAT_NV12 && third == nullptr))) {
+    return false;
+  }
+
+  *raw = (Raw){f, w, h, src, second, third, stride, cstride};
+  return true;
+}
+
+// the picture as premultiplied rgba, mirrored, into the canvas.
+static bool convert(const struct spa_buffer *b, Canvas *to) {
+#ifdef QUARREL_TURBOJPEG
+  if (C.format.media_subtype == SPA_MEDIA_SUBTYPE_mjpg) {
+    return from_jpeg(b, to);
+  }
+#endif
+
+  Raw r;
+
+  if (!raw_of(b, &r) || !room_for(to, r.width, r.height)) {
+    return false;
+  }
+
+  uint8_t *out = to->pixels;
+  uint32_t w = r.width, h = r.height;
+
+  switch (r.format) {
     case SPA_VIDEO_FORMAT_YUY2:
-      from_packed_yuv(src, stride ? stride : w * 2, w, h, 0, 1, 2, 3);
+      from_packed_yuv(out, r.first, r.stride, w, h, 0, 1, 2, 3);
       return true;
     case SPA_VIDEO_FORMAT_UYVY:
-      from_packed_yuv(src, stride ? stride : w * 2, w, h, 1, 0, 3, 2);
+      from_packed_yuv(out, r.first, r.stride, w, h, 1, 0, 3, 2);
       return true;
     case SPA_VIDEO_FORMAT_NV12:
-      if (second == nullptr) {
-        return false;
-      }
-
-      from_planar_yuv(src, stride, second, second + 1, cstride, 2, w, h);
+      from_planar_yuv(out, r.first, r.stride, r.second, r.second + 1,
+                      r.chroma_stride, 2, w, h);
       return true;
     case SPA_VIDEO_FORMAT_I420:
+      from_planar_yuv(out, r.first, r.stride, r.second, r.third,
+                      r.chroma_stride, 1, w, h);
+      return true;
     case SPA_VIDEO_FORMAT_YV12:
-      if (second == nullptr || third == nullptr) {
-        return false;
-      }
-
-      from_planar_yuv(src, stride, f == SPA_VIDEO_FORMAT_I420 ? second : third,
-                      f == SPA_VIDEO_FORMAT_I420 ? third : second, cstride, 1,
-                      w, h);
+      from_planar_yuv(out, r.first, r.stride, r.third, r.second,
+                      r.chroma_stride, 1, w, h);
       return true;
     case SPA_VIDEO_FORMAT_RGBx:
     case SPA_VIDEO_FORMAT_RGBA:
-      from_rgb(src, stride ? stride : w * 4, w, h, 4, 0, 1, 2);
+      from_rgb(out, r.first, r.stride, w, h, 4, 0, 1, 2);
       return true;
     case SPA_VIDEO_FORMAT_BGRx:
     case SPA_VIDEO_FORMAT_BGRA:
-      from_rgb(src, stride ? stride : w * 4, w, h, 4, 2, 1, 0);
+      from_rgb(out, r.first, r.stride, w, h, 4, 2, 1, 0);
       return true;
     case SPA_VIDEO_FORMAT_RGB:
-      from_rgb(src, stride ? stride : w * 3, w, h, 3, 0, 1, 2);
+      from_rgb(out, r.first, r.stride, w, h, 3, 0, 1, 2);
       return true;
     case SPA_VIDEO_FORMAT_BGR:
-      from_rgb(src, stride ? stride : w * 3, w, h, 3, 2, 1, 0);
+      from_rgb(out, r.first, r.stride, w, h, 3, 2, 1, 0);
       return true;
     default:
       return false;
   }
+}
+
+// the buffer as the camera filled it, for what a frame can say it holds:
+// nothing is converted, and nothing is mirrored.
+static bool as_frame(const struct spa_buffer *b, VideoFrame *f) {
+  Raw r;
+
+  if (!raw_of(b, &r)) {
+    return false;
+  }
+
+  *f = (VideoFrame){
+    .width = r.width,
+    .height = r.height,
+    .planes = {r.first},
+    .strides = {r.stride},
+  };
+
+  switch (r.format) {
+    case SPA_VIDEO_FORMAT_YUY2:
+      f->format = FRAME_YUY2;
+      return true;
+    case SPA_VIDEO_FORMAT_NV12:
+      f->format = FRAME_NV12;
+      f->planes[1] = r.second;
+      f->strides[1] = r.chroma_stride;
+      return true;
+    case SPA_VIDEO_FORMAT_I420:
+    case SPA_VIDEO_FORMAT_YV12: {
+      bool swapped = r.format == SPA_VIDEO_FORMAT_YV12;
+
+      f->format = FRAME_I420;
+      f->planes[1] = swapped ? r.third : r.second;
+      f->planes[2] = swapped ? r.second : r.third;
+      f->strides[1] = f->strides[2] = r.chroma_stride;
+      return true;
+    }
+    case SPA_VIDEO_FORMAT_RGBx:
+    case SPA_VIDEO_FORMAT_RGBA:
+      f->format = FRAME_RGBA;
+      return true;
+    case SPA_VIDEO_FORMAT_BGRx:
+    case SPA_VIDEO_FORMAT_BGRA:
+      f->format = FRAME_BGRA;
+      return true;
+    default:
+      return false;
+  }
+}
+
+static uint64_t now(void) {
+  struct timespec t;
+
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
 }
 
 static void shown(void *ctx) {
@@ -302,9 +398,40 @@ static void on_process(void *ctx) {
     return;
   }
 
-  if (!atomic_load(&C.waiting) && convert(last->buffer)) {
-    atomic_store(&C.waiting, true);
-    platform_post(shown, ctx);
+  // every picture goes to the tap, whatever the main thread is doing with
+  // the one before: as the camera filled it when a frame can say so, or
+  // else as the window draws it, which the encoder flips back.
+  VideoFrame f;
+  uint64_t at = now();
+  bool show = !atomic_load(&C.waiting);
+  bool direct = C.tap != nullptr && as_frame(last->buffer, &f);
+
+  if (direct) {
+    f.time = at;
+    C.tap(C.tap_ctx, &f);
+  }
+
+  bool drawn = C.tap != nullptr && !direct;
+  Canvas *to = show ? &C.shown : &C.sent;
+
+  if ((show || drawn) && convert(last->buffer, to)) {
+    if (drawn) {
+      f = (VideoFrame){
+        .format = FRAME_RGBA,
+        .width = to->width,
+        .height = to->height,
+        .planes = {to->pixels},
+        .strides = {to->width * 4},
+        .mirrored = true,
+        .time = at,
+      };
+      C.tap(C.tap_ctx, &f);
+    }
+
+    if (show) {
+      atomic_store(&C.waiting, true);
+      platform_post(shown, ctx);
+    }
   }
 
   pw_stream_queue_buffer(C.stream, last);
@@ -565,14 +692,14 @@ void camera_follow(const char *id) {
 
 civue_texture camera_picture(uint32_t *width, uint32_t *height) {
   if (C.pending) {
-    civue_texture made = civue_gfx_upload_image(C.gfx, C.picture_width,
-                                                C.picture_height, C.pixels);
+    civue_texture made = civue_gfx_upload_image(C.gfx, C.shown.width,
+                                                C.shown.height, C.shown.pixels);
 
     if (made != 0) {
       retire(C.texture);
       C.texture = made;
-      C.width = C.picture_width;
-      C.height = C.picture_height;
+      C.width = C.shown.width;
+      C.height = C.shown.height;
       C.fresh = true;
     }
 
@@ -587,4 +714,21 @@ civue_texture camera_picture(uint32_t *width, uint32_t *height) {
   *width = C.width;
   *height = C.height;
   return C.texture;
+}
+
+void camera_tap(void (*frame)(void *ctx, const VideoFrame *f), void *ctx) {
+  // the tap runs with the loop's lock held: taking it waits for a call of
+  // the one before to end. before the loop is there, nothing runs yet.
+  bool running = pipe_loop() != nullptr;
+
+  if (running) {
+    pipe_lock();
+  }
+
+  C.tap = frame;
+  C.tap_ctx = ctx;
+
+  if (running) {
+    pipe_unlock();
+  }
 }

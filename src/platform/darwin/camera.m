@@ -1,6 +1,8 @@
 #import <AVFoundation/AVFoundation.h>
+#import <Accelerate/Accelerate.h>
 #import <Metal/Metal.h>
 
+#include <pthread.h>
 #include <stdatomic.h>
 
 #include "voice/camera.h"
@@ -8,6 +10,8 @@
 @interface QuarrelCameraSink
     : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property(nonatomic) uint32_t run;
+// its run was shut: the frames still on their way go nowhere.
+@property(atomic) BOOL over;
 @end
 
 static AVCaptureSession *session;
@@ -24,6 +28,15 @@ static uint32_t run;
 static void (*on_changed)(void);
 // a picture waits for the main thread, the ones after it are dropped.
 static atomic_bool waiting;
+// what is filmed is not mirrored, for who it is sent to: the picture shown
+// here is flipped through these pixels.
+static uint8_t *flipped;
+static size_t flipped_cap;
+// held while the tap runs, so that changing it waits for the call under
+// way.
+static pthread_mutex_t tap_lock = PTHREAD_MUTEX_INITIALIZER;
+static void (*tap)(void *ctx, const VideoFrame *f);
+static void *tap_ctx;
 
 static void show(CVPixelBufferRef pixels) {
   size_t width = CVPixelBufferGetWidth(pixels);
@@ -52,13 +65,56 @@ static void show(CVPixelBufferRef pixels) {
     }
   }
 
+  if (width * height * 4 > flipped_cap) {
+    free(flipped);
+    flipped = malloc(width * height * 4);
+    flipped_cap = flipped != nullptr ? width * height * 4 : 0;
+  }
+
+  if (flipped == nullptr) {
+    return;
+  }
+
   CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+
+  vImage_Buffer from = {CVPixelBufferGetBaseAddress(pixels), height, width,
+                        CVPixelBufferGetBytesPerRow(pixels)};
+  vImage_Buffer to = {flipped, height, width, width * 4};
+
+  vImageHorizontalReflect_ARGB8888(&from, &to, kvImageNoFlags);
+  CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
   [picture replaceRegion:MTLRegionMake2D(0, 0, width, height)
              mipmapLevel:0
-               withBytes:CVPixelBufferGetBaseAddress(pixels)
-             bytesPerRow:CVPixelBufferGetBytesPerRow(pixels)];
-  CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+               withBytes:flipped
+             bytesPerRow:width * 4];
   fresh = true;
+}
+
+// hands the picture to the call, on the capture queue.
+static void hand_over(CMSampleBufferRef sample, CVPixelBufferRef pixels) {
+  CMTime at = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sample),
+                                 1000000, kCMTimeRoundingMethod_Default);
+
+  pthread_mutex_lock(&tap_lock);
+
+  if (tap != nullptr &&
+      CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) ==
+        kCVReturnSuccess) {
+    VideoFrame f = {
+      .format = FRAME_BGRA,
+      .width = (uint32_t)CVPixelBufferGetWidth(pixels),
+      .height = (uint32_t)CVPixelBufferGetHeight(pixels),
+      .planes = {CVPixelBufferGetBaseAddress(pixels)},
+      .strides = {(uint32_t)CVPixelBufferGetBytesPerRow(pixels)},
+      .time = (uint64_t)at.value,
+      .native = pixels,
+    };
+
+    tap(tap_ctx, &f);
+    CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+  }
+
+  pthread_mutex_unlock(&tap_lock);
 }
 
 @implementation QuarrelCameraSink
@@ -69,7 +125,13 @@ static void show(CVPixelBufferRef pixels) {
   CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
   uint32_t mine = self.run;
 
-  if (pixels == nullptr || atomic_exchange(&waiting, true)) {
+  if (pixels == nullptr || self.over) {
+    return;
+  }
+
+  hand_over(sample, pixels);
+
+  if (atomic_exchange(&waiting, true)) {
     return;
   }
 
@@ -141,7 +203,7 @@ static void film(void) {
 
   if (connection.supportsVideoMirroring) {
     connection.automaticallyAdjustsVideoMirroring = NO;
-    connection.videoMirrored = YES;
+    connection.videoMirrored = NO;
   }
 
   [made commitConfiguration];
@@ -157,6 +219,7 @@ static void shut(void) {
   AVCaptureSession *made = session;
 
   run++;
+  sink.over = YES;
   session = nil;
   sink = nil;
   fresh = false;
@@ -249,4 +312,11 @@ civue_texture camera_picture(uint32_t *width, uint32_t *height) {
   *width = (uint32_t)picture.width;
   *height = (uint32_t)picture.height;
   return texture;
+}
+
+void camera_tap(void (*frame)(void *ctx, const VideoFrame *f), void *ctx) {
+  pthread_mutex_lock(&tap_lock);
+  tap = frame;
+  tap_ctx = ctx;
+  pthread_mutex_unlock(&tap_lock);
 }

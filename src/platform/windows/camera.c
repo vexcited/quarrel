@@ -39,6 +39,11 @@ typedef struct {
   uint8_t *pixels;
   size_t cap;
   uint32_t width, height;
+
+  // the thread's own: a picture whose rows came bottom first, turned over
+  // for the tap.
+  uint8_t *upright;
+  size_t upright_cap;
 } Film;
 
 static struct {
@@ -51,10 +56,19 @@ static struct {
   Film *film;
 } C;
 
+// who films through the camera for a call, told every picture on the
+// thread that films. the lock is held while it runs and while it changes:
+// one picture at a time whichever thread films, and none once another tap
+// took its place.
+static SRWLOCK tap_lock = SRWLOCK_INIT;
+static void (*tap)(void *ctx, const VideoFrame *f);
+static void *tap_ctx;
+
 static void release(Film *f) {
   if (atomic_fetch_sub(&f->refs, 1) == 1) {
     free(f->link);
     free(f->pixels);
+    free(f->upright);
     free(f);
   }
 }
@@ -286,16 +300,71 @@ static bool room_for(Film *f, uint32_t w, uint32_t h) {
   return true;
 }
 
+// microseconds of a clock that only goes on, over stops and starts too.
+static uint64_t now(void) {
+  static LARGE_INTEGER frequency;
+  LARGE_INTEGER ticks;
+
+  if (frequency.QuadPart == 0) {
+    QueryPerformanceFrequency(&frequency);
+  }
+
+  QueryPerformanceCounter(&ticks);
+  return (uint64_t)((double)ticks.QuadPart * 1e6 / (double)frequency.QuadPart);
+}
+
+// the picture as the camera filmed it, not mirrored, to the tap.
+static void hand(Film *f, const uint8_t *top, LONG pitch, uint32_t w,
+                 uint32_t h) {
+  AcquireSRWLockExclusive(&tap_lock);
+
+  // a frame has its rows top first.
+  if (tap != nullptr && pitch < 0 && !atomic_load(&f->stop)) {
+    size_t row = (size_t)w * 4, need = row * h;
+
+    if (need > f->upright_cap) {
+      uint8_t *grown = realloc(f->upright, need);
+
+      f->upright = grown != nullptr ? grown : f->upright;
+      f->upright_cap = grown != nullptr ? need : f->upright_cap;
+    }
+
+    for (uint32_t y = 0; need <= f->upright_cap && y < h; y++) {
+      memcpy(f->upright + y * row, top + (ptrdiff_t)y * pitch, row);
+    }
+
+    top = need <= f->upright_cap ? f->upright : nullptr;
+    pitch = (LONG)row;
+  }
+
+  if (tap != nullptr && top != nullptr && !atomic_load(&f->stop)) {
+    VideoFrame frame = {
+      .format = FRAME_BGRA,
+      .width = w,
+      .height = h,
+      .planes = {top},
+      .strides = {(uint32_t)pitch},
+      .time = now(),
+    };
+
+    tap(tap_ctx, &frame);
+  }
+
+  ReleaseSRWLockExclusive(&tap_lock);
+}
+
+// every picture goes to the tap, and to the window when it took the last
+// one: true then.
 static bool take(Film *f, IMFSample *sample, const Shape *shape) {
   IMFMediaBuffer *buffer = nullptr;
   IMF2DBuffer *flat = nullptr;
   BYTE *data = nullptr;
   LONG pitch = 0;
   DWORD len = 0;
-  bool taken = false;
   uint32_t w = shape->width, h = shape->height;
+  bool taken = !atomic_load(&f->waiting);
 
-  if (w == 0 || h == 0 || !room_for(f, w, h) ||
+  if (w == 0 || h == 0 || (taken && !room_for(f, w, h)) ||
       FAILED(sample->lpVtbl->ConvertToContiguousBuffer(sample, &buffer))) {
     return false;
   }
@@ -305,20 +374,33 @@ static bool take(Film *f, IMFSample *sample, const Shape *shape) {
   if (SUCCEEDED(buffer->lpVtbl->QueryInterface(buffer, &IID_IMF2DBuffer,
                                                (void **)&flat)) &&
       SUCCEEDED(flat->lpVtbl->Lock2D(flat, &data, &pitch))) {
-    convert(f, data, pitch, w, h);
+    hand(f, data, pitch, w, h);
+
+    if (taken) {
+      convert(f, data, pitch, w, h);
+    }
+
     flat->lpVtbl->Unlock2D(flat);
-    taken = true;
   }
   else if (SUCCEEDED(buffer->lpVtbl->Lock(buffer, &data, nullptr, &len))) {
     size_t rows = (size_t)(shape->stride < 0 ? -shape->stride : shape->stride);
+    const uint8_t *top = shape->stride < 0 ? data + rows * (h - 1) : data;
 
     if (rows >= (size_t)w * 4 && len >= rows * h) {
-      convert(f, shape->stride < 0 ? data + rows * (h - 1) : data,
-              shape->stride, w, h);
-      taken = true;
+      hand(f, top, shape->stride, w, h);
+
+      if (taken) {
+        convert(f, top, shape->stride, w, h);
+      }
+    }
+    else {
+      taken = false;
     }
 
     buffer->lpVtbl->Unlock(buffer);
+  }
+  else {
+    taken = false;
   }
 
   if (flat != nullptr) {
@@ -461,7 +543,7 @@ static DWORD WINAPI run(void *arg) {
     }
 
     if (SUCCEEDED(hr) && sample != nullptr && !atomic_load(&f->stop) &&
-        !atomic_load(&f->waiting) && take(f, sample, &shape)) {
+        take(f, sample, &shape)) {
       atomic_store(&f->waiting, true);
       post(f, shown);
     }
@@ -596,6 +678,13 @@ void camera_follow(const char *id) {
   free(C.filming);
   C.filming = id != nullptr ? strdup(id) : nullptr;
   film();
+}
+
+void camera_tap(void (*frame)(void *ctx, const VideoFrame *f), void *ctx) {
+  AcquireSRWLockExclusive(&tap_lock);
+  tap = frame;
+  tap_ctx = ctx;
+  ReleaseSRWLockExclusive(&tap_lock);
 }
 
 civue_texture camera_picture(uint32_t *width, uint32_t *height) {

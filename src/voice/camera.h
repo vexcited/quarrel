@@ -5,6 +5,8 @@
 
 #include <civue/gfx.h>
 
+#include "voice/frame.h"
+
 /* ========================================================================== */
 /* what a camera sees, as a texture to draw, mirrored as its owner expects    */
 /* to see themselves. main thread.                                            */
@@ -22,5 +24,12 @@ bool camera_denied(void);
 void camera_follow(const char *id);
 // the last picture and its size in pixels, 0 before the first one.
 civue_texture camera_picture(uint32_t *width, uint32_t *height);
+
+// `frame` runs with every picture filmed while the camera runs, on a thread
+// of the camera's, for a call to send them: none is dropped for the window
+// being slow to draw. it stays over stops and starts, until another is
+// given. a null one ends it, and no call of the one before runs once this
+// returned.
+void camera_tap(void (*frame)(void *ctx, const VideoFrame *f), void *ctx);
 
 #endif
