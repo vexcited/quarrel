@@ -1,14 +1,20 @@
 #ifndef QUARREL_VOICE_VOICE_H
 #define QUARREL_VOICE_VOICE_H
 
+#include <civue/gfx.h>
+
 #include "discord/util.h"
+#include "voice/frame.h"
+#include "voice/video.h"
 
 /* ========================================================================== */
 /* one call: the voice socket that sets it up, the udp socket its sound goes  */
 /* through, and the microphone and speakers. the gateway says where to        */
 /* connect, see session_voice_join. everything is called from the main        */
 /* thread, `changed` runs on it. sound is encoded, encrypted and mixed on     */
-/* threads of the call's own.                                                 */
+/* threads of the call's own. a call carries a camera's pictures beside its   */
+/* sound. a screen shared in it goes through a second connection, a stream,   */
+/* for who shares it and for each one who watches.                            */
 /* ========================================================================== */
 
 typedef enum : uint8_t {
@@ -34,6 +40,13 @@ typedef struct {
 } VoiceEvents;
 
 Voice *voice_new(Snowflake self_id, const VoiceEvents *e);
+// the connection of a screen shared in `call`: its pictures, and what it
+// plays, which is heard through the call's speakers. it has no microphone.
+// voice_connect takes for it what the gateway's STREAM_CREATE and
+// STREAM_SERVER_UPDATE gave: the server's id for the guild's and the
+// channel's of the stream, with the session of the call. freeing the call
+// ends it, it is still to be freed.
+Voice *voice_new_stream(Voice *call, const VoiceEvents *e);
 void voice_free(Voice *v);
 
 // connects with what the gateway's VOICE_STATE_UPDATE and
@@ -67,5 +80,30 @@ bool voice_microphone_starting(const Voice *v);
 // whether sound of `user_id` came in the last moments, the account's own
 // microphone for its own id.
 bool voice_speaking(const Voice *v, Snowflake user_id);
+
+/* ========================================================================== */
+/* pictures: a camera's on a call, a screen's on a stream.                    */
+/* ========================================================================== */
+
+// sends the frames voice_video_frame is given from now on, as soon as the
+// call is connected and for as long as it is, over its reconnections.
+void voice_video_start(Voice *v, const VideoSending *how);
+void voice_video_stop(Voice *v);
+// pictures are going out, which they are not while the call connects.
+bool voice_video_sending(const Voice *v);
+// a frame of the camera or of the screen. any thread, one at a time: it
+// may not be running when the call is freed.
+void voice_video_frame(Voice *v, const VideoFrame *f);
+// what a shared screen plays, for a stream: interleaved stereo floats at
+// 48 kHz. an audio thread, nothing blocks. it may not be running when the
+// stream is freed.
+void voice_sound(Voice *v, const float *samples, size_t frames);
+
+// whether `user_id` sends pictures here.
+bool voice_video_from(const Voice *v, Snowflake user_id);
+// what `user_id` shows right now and its size in pixels, 0 before their
+// first picture came. valid until the frame being drawn is done.
+civue_texture voice_picture(Voice *v, Snowflake user_id, uint32_t *width,
+                            uint32_t *height);
 
 #endif

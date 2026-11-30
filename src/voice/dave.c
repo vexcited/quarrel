@@ -187,6 +187,10 @@ void dave_set_ssrc(Dave *d, uint32_t ssrc) {
   daveEncryptorAssignSsrcToCodec(d->encryptor, ssrc, DAVE_CODEC_OPUS);
 }
 
+void dave_set_video_ssrc(Dave *d, uint32_t ssrc) {
+  daveEncryptorAssignSsrcToCodec(d->encryptor, ssrc, DAVE_CODEC_H264);
+}
+
 static void send_key_package(Dave *d) {
   uint8_t *bytes = nullptr;
   size_t len = 0;
@@ -355,23 +359,27 @@ void dave_welcome(Dave *d, uint16_t transition_id, const uint8_t *bytes,
   joined(d, transition_id);
 }
 
-size_t dave_sealed_size(Dave *d, size_t len) {
-  return daveEncryptorGetMaxCiphertextByteSize(d->encryptor,
-                                               DAVE_MEDIA_TYPE_AUDIO, len);
+static DAVEMediaType media_of(bool video) {
+  return video ? DAVE_MEDIA_TYPE_VIDEO : DAVE_MEDIA_TYPE_AUDIO;
 }
 
-size_t dave_seal(Dave *d, uint32_t ssrc, const uint8_t *frame, size_t len,
-                 uint8_t *out, size_t cap) {
+size_t dave_sealed_size(Dave *d, bool video, size_t len) {
+  return daveEncryptorGetMaxCiphertextByteSize(d->encryptor, media_of(video),
+                                               len);
+}
+
+size_t dave_seal(Dave *d, bool video, uint32_t ssrc, const uint8_t *frame,
+                 size_t len, uint8_t *out, size_t cap) {
   size_t written = 0;
   DAVEEncryptorResultCode code =
-    daveEncryptorEncrypt(d->encryptor, DAVE_MEDIA_TYPE_AUDIO, ssrc, frame, len,
-                         out, cap, &written);
+    daveEncryptorEncrypt(d->encryptor, media_of(video), ssrc, frame, len, out,
+                         cap, &written);
 
   return code == DAVE_ENCRYPTOR_RESULT_CODE_SUCCESS ? written : 0;
 }
 
-size_t dave_open(Dave *d, Snowflake user_id, const uint8_t *frame, size_t len,
-                 uint8_t *out, size_t cap) {
+size_t dave_open(Dave *d, bool video, Snowflake user_id, const uint8_t *frame,
+                 size_t len, uint8_t *out, size_t cap) {
   size_t written = 0;
   DAVEDecryptorResultCode code = DAVE_DECRYPTOR_RESULT_CODE_MISSING_CRYPTOR;
 
@@ -379,10 +387,10 @@ size_t dave_open(Dave *d, Snowflake user_id, const uint8_t *frame, size_t len,
   User *user = find(d, user_id);
 
   if (user != nullptr &&
-      daveDecryptorGetMaxPlaintextByteSize(user->decryptor,
-                                           DAVE_MEDIA_TYPE_AUDIO, len) <= cap) {
-    code = daveDecryptorDecrypt(user->decryptor, DAVE_MEDIA_TYPE_AUDIO, frame,
-                                len, out, cap, &written);
+      daveDecryptorGetMaxPlaintextByteSize(user->decryptor, media_of(video),
+                                           len) <= cap) {
+    code = daveDecryptorDecrypt(user->decryptor, media_of(video), frame, len,
+                                out, cap, &written);
   }
 
   pthread_mutex_unlock(&d->lock);

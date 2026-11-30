@@ -10,8 +10,8 @@
 /* discord's end to end encryption of calls, dave, over its libdave: the mls  */
 /* group every member of a call is in, and the keys of each frame that come   */
 /* out of it. the voice socket carries the group's messages, which the main   */
-/* thread hands here. frames are encrypted and decrypted from the media       */
-/* thread.                                                                    */
+/* thread hands here. frames are encrypted and decrypted from the threads the */
+/* call's sound and pictures run on.                                          */
 /* ========================================================================== */
 
 typedef struct Dave Dave;
@@ -29,7 +29,8 @@ typedef struct {
 // the highest version of the protocol this build speaks.
 uint16_t dave_max_version(void);
 
-// `group_id` is the channel's id.
+// `group_id` is the channel's id, or for a screen shared in it one less
+// than the id of the server it goes through.
 Dave *dave_new(Snowflake self_id, Snowflake group_id, const DaveEvents *e);
 void dave_free(Dave *d);
 
@@ -37,8 +38,9 @@ void dave_free(Dave *d);
 void dave_add_user(Dave *d, Snowflake user_id);
 void dave_remove_user(Dave *d, Snowflake user_id);
 
-// the ssrc the account's own audio is sent with.
+// the ssrcs the account's own sound and pictures are sent with.
 void dave_set_ssrc(Dave *d, uint32_t ssrc);
+void dave_set_video_ssrc(Dave *d, uint32_t ssrc);
 
 // the version the socket's session description, op 4, chose. 0 is a call
 // without dave.
@@ -55,14 +57,16 @@ void dave_commit(Dave *d, uint16_t transition_id, const uint8_t *bytes,
 void dave_welcome(Dave *d, uint16_t transition_id, const uint8_t *bytes,
                   size_t len);
 
-// what an opus frame grows to at most.
-size_t dave_sealed_size(Dave *d, size_t len);
+// what a frame grows to at most: one of opus, or with `video` a picture
+// of h.264, whose nal headers stay in the clear for the server to read.
+size_t dave_sealed_size(Dave *d, bool video, size_t len);
 // 0 when the frame cannot be sent yet, the group's keys not being there.
-size_t dave_seal(Dave *d, uint32_t ssrc, const uint8_t *frame, size_t len,
-                 uint8_t *out, size_t cap);
-// 0 when the frame of `user_id` cannot be read.
-size_t dave_open(Dave *d, Snowflake user_id, const uint8_t *frame, size_t len,
-                 uint8_t *out, size_t cap);
+// any thread.
+size_t dave_seal(Dave *d, bool video, uint32_t ssrc, const uint8_t *frame,
+                 size_t len, uint8_t *out, size_t cap);
+// 0 when the frame of `user_id` cannot be read. any thread.
+size_t dave_open(Dave *d, bool video, Snowflake user_id, const uint8_t *frame,
+                 size_t len, uint8_t *out, size_t cap);
 
 // whether frames are encrypted end to end right now.
 bool dave_active(Dave *d);

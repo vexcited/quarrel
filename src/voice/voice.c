@@ -29,6 +29,7 @@
 #include "voice/denoise.h"
 #include "voice/devices.h"
 #include "voice/rtp.h"
+#include "voice/video.h"
 
 // the version of the voice socket the desktop client speaks.
 constexpr char VOICE_QUERY[] = "/?v=9";
@@ -48,6 +49,7 @@ enum {
   OP_CLIENTS_CONNECT = 11,
   OP_VIDEO = 12,
   OP_CLIENT_DISCONNECT = 13,
+  OP_MEDIA_SINK_WANTS = 15,
   OP_DAVE_PREPARE_TRANSITION = 21,
   OP_DAVE_EXECUTE_TRANSITION = 22,
   OP_DAVE_TRANSITION_READY = 23,
@@ -68,6 +70,27 @@ constexpr int FRAME_MAX = AUDIO_RATE * 120 / 1000;
 constexpr size_t OPUS_MAX = 1275;
 constexpr size_t PACKET_MAX = 2048;
 constexpr int BITRATE = 64000;
+// what a shared screen plays is music as much as speech, in stereo.
+constexpr int SOUND_BITRATE = 128000;
+constexpr int SOUND_CHANNELS = 2;
+// how loud it has to be to be sent, and for how many frames it then is.
+constexpr float SOUND_GATE = 0.0001f;
+constexpr int SOUND_HANGOVER = 50;
+// the sockets hold a keyframe's worth of packets, which come in a burst.
+constexpr int SOCKET_ROOM = 1 << 20;
+// who may be seen at once, which is what a channel lets film.
+constexpr size_t VIDEOS_MAX = 32;
+constexpr size_t SHARES_MAX = 8;
+// how long the media thread sleeps: pictures have packets to ask for again
+// within milliseconds.
+constexpr int IDLE_MS = 250;
+constexpr int PICTURES_MS = 5;
+// the speaking flags: a microphone, and what a shared screen plays.
+constexpr int SPEAKING_VOICE = 1;
+constexpr int SPEAKING_SOUND = 2;
+// webrtc's playout delay, the sixth of the extensions discord's clients
+// name: both ends of it 0, pictures are shown as they come.
+static const uint8_t PLAYOUT[] = {0x62, 0, 0, 0};
 
 constexpr size_t STREAMS_MAX = 64;
 // a second of sound, a power of two.
@@ -100,6 +123,9 @@ typedef struct {
   // 0 for a free one. the main thread gives them, the others read.
   atomic_uint ssrc;
   atomic_uint_fast64_t user_id;
+  // the connection whose media thread fills it: the call's own, or the one
+  // of a screen shared in it.
+  _Atomic(Voice *) writer;
   // when its sound last came, milliseconds.
   atomic_uint_fast64_t heard_at;
 
@@ -143,8 +169,36 @@ struct Voice {
   bool described;
   int resumes;
 
+  // the call a shared screen belongs to, whose speakers it plays through.
+  // null for a call, which knows the screens shared in it.
+  Voice *call;
+  Voice *shares[SHARES_MAX];
+
   Dave *dave;
-  uint32_t ssrc;
+  uint32_t ssrc, video_ssrc, rtx_ssrc;
+  // the server only reads h.264 from this client when it says so.
+  bool h264;
+  // every packet is numbered and sealed in turn, whichever thread sends it.
+  pthread_mutex_t send_lock;
+  uint32_t nonce;
+
+  // the pictures sent. frames come from a camera's or a screen's thread and
+  // the server's feedback from the media one, both as readers: only the main
+  // thread makes it or lets go of it, as the writer.
+  pthread_rwlock_t out_lock;
+  VideoOut *out;
+  bool video_wanted;
+  VideoSending sending;
+  // the size the server was last told, and whether it said nobody watches.
+  uint32_t told_width, told_height;
+  bool unwatched;
+
+  // the pictures received. the media thread reads them with the lock held,
+  // the main one changes them with it.
+  pthread_mutex_t videos_lock;
+  VideoIn *videos[VIDEOS_MAX];
+  atomic_bool pictures;
+
   struct sockaddr_in server;
   int udp;
   int wake[2];
@@ -177,6 +231,11 @@ static void changed(Voice *v) {
   if (v->e.changed != nullptr) {
     v->e.changed(v->e.ctx);
   }
+}
+
+// whose speakers a connection plays through.
+static Voice *host_of(Voice *v) {
+  return v->call != nullptr ? v->call : v;
 }
 
 /* ========================================================================== */
@@ -310,7 +369,7 @@ typedef struct {
   Voice *v;
   uint32_t generation;
   uint16_t sequence;
-  uint32_t timestamp, nonce;
+  uint32_t timestamp;
   bool discovered;
   int tries;
   double discovery_at, keepalive_at;
@@ -318,6 +377,8 @@ typedef struct {
   int open, silences;
   bool speaking;
   float pcm[FRAME_MAX];
+  // an opened packet, and the frame or the feedback that was in it.
+  uint8_t sealed[PACKET_MAX], frame[PACKET_MAX];
   // null when it could not be made: the noise then stays.
   Denoise *denoise;
 } Media;
@@ -360,10 +421,14 @@ static bool read_discovery(Media *m, const uint8_t *packet, size_t len) {
 }
 
 static Stream *stream_of(Voice *v, uint32_t ssrc) {
+  Voice *host = host_of(v);
+
   for (size_t i = 0; i < STREAMS_MAX; i++) {
-    if (atomic_load_explicit(&v->streams[i].ssrc, memory_order_acquire) ==
-        ssrc) {
-      return &v->streams[i];
+    Stream *s = &host->streams[i];
+
+    if (atomic_load_explicit(&s->ssrc, memory_order_acquire) == ssrc &&
+        atomic_load_explicit(&s->writer, memory_order_relaxed) == v) {
+      return s;
     }
   }
 
@@ -386,19 +451,88 @@ static void play(Stream *s, const float *pcm, int count) {
                         memory_order_release);
 }
 
-static void receive(Media *m, const uint8_t *packet, size_t len) {
-  Voice *v = m->v;
-  uint8_t sealed[PACKET_MAX], frame[PACKET_MAX];
-  size_t sealed_len = 0;
-  RtpHeader h;
+// seals a packet and sends it, from whichever thread has one to send.
+static void send_packet(Voice *v, const RtpHeader *h, const uint8_t *extension,
+                        size_t extension_len, const uint8_t *payload,
+                        size_t len) {
+  uint8_t packet[PACKET_MAX];
 
-  if (!rtp_open(v->cipher, packet, len, &h, sealed, sizeof sealed,
-                &sealed_len) ||
-      h.type != RTP_OPUS) {
-    return;
+  pthread_mutex_lock(&v->send_lock);
+
+  size_t size =
+    rtp_seal_extended(v->cipher, h, v->nonce++, extension, extension_len,
+                      payload, len, packet, sizeof packet);
+
+  if (size != 0) {
+    send(v->udp, packet, size, 0);
   }
 
-  Stream *s = stream_of(v, h.ssrc);
+  pthread_mutex_unlock(&v->send_lock);
+}
+
+/* ========================================================================== */
+/* what the pictures borrow of the call: its keys and its socket.             */
+/* ========================================================================== */
+
+static size_t link_sealed_size(void *ctx, size_t len) {
+  Voice *v = ctx;
+
+  return dave_sealed_size(v->dave, true, len);
+}
+
+static size_t link_seal(void *ctx, uint32_t ssrc, const uint8_t *frame,
+                        size_t len, uint8_t *out, size_t cap) {
+  Voice *v = ctx;
+
+  return dave_seal(v->dave, true, ssrc, frame, len, out, cap);
+}
+
+static size_t link_open(void *ctx, Snowflake user_id, const uint8_t *frame,
+                        size_t len, uint8_t *out, size_t cap) {
+  Voice *v = ctx;
+
+  return dave_open(v->dave, true, user_id, frame, len, out, cap);
+}
+
+static void link_send(void *ctx, const RtpHeader *h, const uint8_t *payload,
+                      size_t len) {
+  send_packet(ctx, h, PLAYOUT, sizeof PLAYOUT, payload, len);
+}
+
+static void link_send_rtcp(void *ctx, const uint8_t *report, size_t len) {
+  Voice *v = ctx;
+  uint8_t packet[PACKET_MAX];
+
+  pthread_mutex_lock(&v->send_lock);
+
+  size_t size =
+    rtcp_seal(v->cipher, v->nonce++, report, len, packet, sizeof packet);
+
+  if (size != 0) {
+    send(v->udp, packet, size, 0);
+  }
+
+  pthread_mutex_unlock(&v->send_lock);
+}
+
+static VideoLink link_of(Voice *v) {
+  return (VideoLink){
+    .ctx = v,
+    .sealed_size = link_sealed_size,
+    .seal = link_seal,
+    .open = link_open,
+    .send = link_send,
+    .send_rtcp = link_send_rtcp,
+  };
+}
+
+/* ========================================================================== */
+/* the media thread: what the socket receives.                                */
+/* ========================================================================== */
+
+static void hear(Media *m, const RtpHeader *h, size_t sealed_len) {
+  Voice *v = m->v;
+  Stream *s = stream_of(v, h->ssrc);
 
   // nobody is known to send with this ssrc yet.
   if (s == nullptr) {
@@ -406,13 +540,14 @@ static void receive(Media *m, const uint8_t *packet, size_t len) {
   }
 
   Snowflake user_id = atomic_load(&s->user_id);
-  size_t n =
-    dave_open(v->dave, user_id, sealed, sealed_len, frame, sizeof frame);
+  size_t n = dave_open(v->dave, false, user_id, m->sealed, sealed_len, m->frame,
+                       sizeof m->frame);
 
   if (n == 0) {
     return;
   }
 
+  // one channel, whatever was sent: a screen's stereo is mixed down.
   if (s->decoder == nullptr) {
     int error = 0;
 
@@ -424,27 +559,27 @@ static void receive(Media *m, const uint8_t *packet, size_t len) {
   }
 
   // the slot was another's before.
-  if (s->decoding != h.ssrc) {
+  if (s->decoding != h->ssrc) {
     opus_decoder_ctl(s->decoder, OPUS_RESET_STATE);
-    s->decoding = h.ssrc;
+    s->decoding = h->ssrc;
     s->started = false;
   }
 
-  int16_t ahead = (int16_t)(h.sequence - s->next);
+  int16_t ahead = (int16_t)(h->sequence - s->next);
 
   // late or twice.
   if (s->started && ahead < 0) {
     return;
   }
 
-  bool silent = n == sizeof SILENCE && memcmp(frame, SILENCE, n) == 0;
+  bool silent = n == sizeof SILENCE && memcmp(m->frame, SILENCE, n) == 0;
 
   if (!silent) {
     atomic_store(&s->heard_at, now_ms());
   }
 
-  if (atomic_load_explicit(&v->deaf, memory_order_relaxed)) {
-    s->next = (uint16_t)(h.sequence + 1);
+  if (atomic_load_explicit(&host_of(v)->deaf, memory_order_relaxed)) {
+    s->next = (uint16_t)(h->sequence + 1);
     s->started = true;
     return;
   }
@@ -458,40 +593,122 @@ static void receive(Media *m, const uint8_t *packet, size_t len) {
     }
   }
 
-  int count =
-    opus_decode_float(s->decoder, frame, (opus_int32)n, m->pcm, FRAME_MAX, 0);
+  int count = opus_decode_float(s->decoder, m->frame, (opus_int32)n, m->pcm,
+                                FRAME_MAX, 0);
 
   if (count > 0) {
     play(s, m->pcm, count);
   }
 
-  s->next = (uint16_t)(h.sequence + 1);
+  s->next = (uint16_t)(h->sequence + 1);
   s->started = true;
 }
 
+static void see(Media *m, const RtpHeader *h, size_t len) {
+  Voice *v = m->v;
+  double now = platform_now();
+
+  pthread_mutex_lock(&v->videos_lock);
+
+  for (size_t i = 0; i < VIDEOS_MAX; i++) {
+    VideoIn *in = v->videos[i];
+
+    if (in != nullptr && (video_in_ssrc(in) == h->ssrc ||
+                          video_in_rtx_ssrc(in) == h->ssrc)) {
+      video_in_packet(in, h, m->sealed, len, now);
+      break;
+    }
+  }
+
+  pthread_mutex_unlock(&v->videos_lock);
+}
+
+static void receive(Media *m, const uint8_t *packet, size_t len) {
+  Voice *v = m->v;
+  size_t opened = 0;
+  RtpHeader h;
+
+  // how the pictures sent fare, as the server and who watches see it.
+  if (rtp_is_rtcp(packet, len)) {
+    if (rtcp_open(v->cipher, packet, len, m->frame, sizeof m->frame,
+                  &opened)) {
+      pthread_rwlock_rdlock(&v->out_lock);
+
+      if (v->out != nullptr) {
+        video_out_rtcp(v->out, m->frame, opened);
+      }
+
+      pthread_rwlock_unlock(&v->out_lock);
+    }
+
+    return;
+  }
+
+  if (!rtp_open(v->cipher, packet, len, &h, m->sealed, sizeof m->sealed,
+                &opened)) {
+    return;
+  }
+
+  if (h.type == RTP_OPUS) {
+    hear(m, &h, opened);
+  }
+  else {
+    see(m, &h, opened);
+  }
+}
+
+// asks again for the pictures' packets that are missing, and reports.
+static void tick_pictures(Media *m) {
+  Voice *v = m->v;
+  double now = platform_now();
+
+  pthread_rwlock_rdlock(&v->out_lock);
+
+  if (v->out != nullptr) {
+    video_out_tick(v->out, now);
+  }
+
+  pthread_rwlock_unlock(&v->out_lock);
+  pthread_mutex_lock(&v->videos_lock);
+
+  for (size_t i = 0; i < VIDEOS_MAX; i++) {
+    if (v->videos[i] != nullptr) {
+      video_in_tick(v->videos[i], now);
+    }
+  }
+
+  pthread_mutex_unlock(&v->videos_lock);
+}
+
+/* ========================================================================== */
+/* the media thread: what the microphone heard, or the shared screen played.  */
+/* ========================================================================== */
+
 static void send_frame(Media *m, const uint8_t *opus, size_t len) {
   Voice *v = m->v;
-  uint8_t sealed[PACKET_MAX], packet[PACKET_MAX];
+  uint8_t sealed[PACKET_MAX];
 
-  if (dave_sealed_size(v->dave, len) > sizeof sealed - RTP_OVERHEAD) {
+  if (dave_sealed_size(v->dave, false, len) > sizeof sealed - RTP_OVERHEAD) {
     return;
   }
 
   // 0 while the call's keys are not there yet: nothing goes out unsealed.
-  size_t n = dave_seal(v->dave, v->ssrc, opus, len, sealed, sizeof sealed);
+  size_t n =
+    dave_seal(v->dave, false, v->ssrc, opus, len, sealed, sizeof sealed);
 
   if (n == 0) {
     return;
   }
 
-  RtpHeader h = {RTP_OPUS, m->sequence++, m->timestamp, v->ssrc};
-  size_t size =
-    rtp_seal(v->cipher, &h, m->nonce++, sealed, n, packet, sizeof packet);
+  RtpHeader h = {
+    .type = RTP_OPUS,
+    .sequence = m->sequence++,
+    .timestamp = m->timestamp,
+    .ssrc = v->ssrc,
+  };
 
-  if (size != 0) {
-    send(v->udp, packet, size, 0);
-    m->keepalive_at = platform_now();
-  }
+  send_packet(v, &h, nullptr, 0, sealed, n);
+  m->keepalive_at = platform_now();
 }
 
 static void set_speaking(Media *m, bool speaking) {
@@ -554,26 +771,73 @@ static void capture(Media *m, float *pcm) {
   m->timestamp += (uint32_t)FRAME;
 }
 
+// one frame of what a shared screen plays, both channels: sent while it
+// plays anything.
+static void sound(Media *m, const float *pcm) {
+  Voice *v = m->v;
+  float energy = 0;
+
+  for (int i = 0; i < FRAME * SOUND_CHANNELS; i++) {
+    energy += pcm[i] * pcm[i];
+  }
+
+  bool loud = sqrtf(energy / (FRAME * SOUND_CHANNELS)) > SOUND_GATE;
+
+  m->open = loud ? SOUND_HANGOVER : m->open > 0 ? m->open - 1 : 0;
+
+  if (m->open > 0) {
+    uint8_t opus[OPUS_MAX];
+    opus_int32 n = opus_encode_float(v->encoder, pcm, FRAME, opus, sizeof opus);
+
+    set_speaking(m, true);
+    m->silences = SILENCES;
+
+    if (n > 0) {
+      send_frame(m, opus, (size_t)n);
+    }
+  }
+  else if (m->silences > 0) {
+    m->silences--;
+    send_frame(m, SILENCE, sizeof SILENCE);
+
+    if (m->silences == 0) {
+      set_speaking(m, false);
+    }
+  }
+
+  m->timestamp += (uint32_t)FRAME;
+}
+
 static void drain_capture(Media *m) {
   Voice *v = m->v;
   uint32_t tail = atomic_load_explicit(&v->capture_tail, memory_order_relaxed);
-  float pcm[FRAME];
+  // a microphone is one channel, a screen two.
+  uint32_t frame =
+    (uint32_t)(v->call != nullptr ? FRAME * SOUND_CHANNELS : FRAME);
+  float pcm[FRAME * SOUND_CHANNELS];
 
   for (;;) {
     uint32_t head = atomic_load_explicit(&v->capture_head, memory_order_acquire);
 
-    if (head - tail < (uint32_t)FRAME) {
+    if (head - tail < frame) {
       break;
     }
 
-    for (int i = 0; i < FRAME; i++) {
-      pcm[i] = v->capture[(tail + (uint32_t)i) % CAPTURE_RING];
+    for (uint32_t i = 0; i < frame; i++) {
+      pcm[i] = v->capture[(tail + i) % CAPTURE_RING];
     }
 
-    tail += (uint32_t)FRAME;
+    tail += frame;
     atomic_store_explicit(&v->capture_tail, tail, memory_order_release);
 
-    if (atomic_load(&v->keyed)) {
+    if (!atomic_load(&v->keyed)) {
+      continue;
+    }
+
+    if (v->call != nullptr) {
+      sound(m, pcm);
+    }
+    else {
       capture(m, pcm);
     }
   }
@@ -612,7 +876,7 @@ static void *media_thread(void *arg) {
       keep_alive(m);
     }
 
-    poll(fds, countof(fds), 250);
+    poll(fds, countof(fds), atomic_load(&v->pictures) ? PICTURES_MS : IDLE_MS);
 
     if (fds[1].revents & POLLIN) {
       uint8_t woken[64];
@@ -637,6 +901,10 @@ static void *media_thread(void *arg) {
     }
 
     drain_capture(m);
+
+    if (atomic_load(&v->pictures) && atomic_load(&v->keyed)) {
+      tick_pictures(m);
+    }
   }
 
   denoise_free(m->denoise);
@@ -690,7 +958,16 @@ static void send_identify(Voice *v) {
   json_field(&w, "session_id", v->session_id);
   json_field(&w, "token", v->token);
   json_field(&w, "max_dave_protocol_version", dave_max_version());
-  json_field(&w, "video", false);
+  json_field(&w, "video", true);
+  // what may be sent beside sound: the server answers with their ssrcs.
+  json_key(&w, "streams");
+  json_begin_array(&w);
+  json_begin_object(&w);
+  json_field(&w, "type", v->call != nullptr ? "screen" : "video");
+  json_field(&w, "rid", "100");
+  json_field(&w, "quality", 100);
+  json_end_object(&w);
+  json_end_array(&w);
   json_end_object(&w);
   send_json(v, &w);
 }
@@ -735,6 +1012,15 @@ static void send_select_protocol(Voice *v, const char *address,
   json_field(&w, "priority", 1000);
   json_field(&w, "payload_type", RTP_OPUS);
   json_end_object(&w);
+  json_begin_object(&w);
+  json_field(&w, "name", "H264");
+  json_field(&w, "type", "video");
+  json_field(&w, "priority", 1000);
+  json_field(&w, "payload_type", RTP_H264);
+  json_field(&w, "rtx_payload_type", RTP_H264_RTX);
+  json_field(&w, "encode", true);
+  json_field(&w, "decode", true);
+  json_end_object(&w);
   json_end_array(&w);
   json_field(&w, "rtc_connection_id", connection);
   json_end_object(&w);
@@ -746,25 +1032,83 @@ static void send_speaking(Voice *v, bool speaking) {
 
   begin(&w, OP_SPEAKING);
   json_begin_object(&w);
-  json_field(&w, "speaking", speaking ? 1 : 0);
+  json_field(&w, "speaking",
+             !speaking ? 0
+             : v->call != nullptr ? SPEAKING_SOUND
+                                  : SPEAKING_VOICE);
   json_field(&w, "delay", 0);
   json_field(&w, "ssrc", v->ssrc);
   json_end_object(&w);
   send_json(v, &w);
 }
 
-// what the account sends with: sound only.
+// what the account sends with: sound, and pictures while it has some.
 static void send_sources(Voice *v) {
   cima_json_writer w = {};
+  uint32_t width = 0, height = 0;
+  bool sending = v->out != nullptr;
+
+  if (sending) {
+    video_out_size(v->out, &width, &height);
+    v->told_width = width;
+    v->told_height = height;
+  }
+
+  // nothing went out yet: the most it will be.
+  if (width == 0 || height == 0) {
+    width = v->sending.most_wide;
+    height = v->sending.most_tall;
+  }
 
   begin(&w, OP_VIDEO);
   json_begin_object(&w);
   json_field(&w, "audio_ssrc", v->ssrc);
-  json_field(&w, "video_ssrc", 0);
-  json_field(&w, "rtx_ssrc", 0);
+  json_field(&w, "video_ssrc", sending ? v->video_ssrc : 0);
+  json_field(&w, "rtx_ssrc", sending ? v->rtx_ssrc : 0);
   json_key(&w, "streams");
   json_begin_array(&w);
+
+  if (sending) {
+    json_begin_object(&w);
+    json_field(&w, "type", v->call != nullptr ? "screen" : "video");
+    json_field(&w, "rid", "100");
+    json_field(&w, "ssrc", v->video_ssrc);
+    json_field(&w, "active", true);
+    json_field(&w, "quality", 100);
+    json_field(&w, "rtx_ssrc", v->rtx_ssrc);
+    json_field(&w, "max_bitrate", v->sending.bitrate);
+    json_field(&w, "max_framerate", v->sending.fps);
+    json_key(&w, "max_resolution");
+    json_begin_object(&w);
+    json_field(&w, "type", "fixed");
+    json_field(&w, "width", width);
+    json_field(&w, "height", height);
+    json_end_object(&w);
+    json_end_object(&w);
+  }
+
   json_end_array(&w);
+  json_end_object(&w);
+  send_json(v, &w);
+}
+
+// which of the others' pictures the server is to send: all there are.
+static void send_wants(Voice *v) {
+  cima_json_writer w = {};
+
+  begin(&w, OP_MEDIA_SINK_WANTS);
+  json_begin_object(&w);
+  json_field(&w, "any", 100);
+
+  for (size_t i = 0; i < VIDEOS_MAX; i++) {
+    if (v->videos[i] != nullptr) {
+      char ssrc[12];
+
+      snprintf(ssrc, sizeof ssrc, "%u", video_in_ssrc(v->videos[i]));
+      json_field(&w, ssrc, 100);
+    }
+  }
+
   json_end_object(&w);
   send_json(v, &w);
 }
@@ -829,10 +1173,60 @@ static void close_socket(Voice *v, int code) {
   }
 }
 
-// stops the sound and the threads, the socket staying as it is.
+// whether the media thread has pictures to look after.
+static void count_pictures(Voice *v) {
+  bool any = v->out != nullptr;
+
+  for (size_t i = 0; i < VIDEOS_MAX; i++) {
+    any |= v->videos[i] != nullptr;
+  }
+
+  atomic_store(&v->pictures, any);
+}
+
+static void stop_pictures(Voice *v) {
+  pthread_rwlock_wrlock(&v->out_lock);
+
+  VideoOut *out = v->out;
+
+  v->out = nullptr;
+  pthread_rwlock_unlock(&v->out_lock);
+  // the encoder is waited for: nothing is sealed or sent after this.
+  video_out_free(out);
+  v->told_width = v->told_height = 0;
+  count_pictures(v);
+}
+
+// lets go of the pictures `user_id` sends, everyone's for 0.
+static bool unwatch(Voice *v, Snowflake user_id) {
+  bool any = false;
+
+  for (size_t i = 0; i < VIDEOS_MAX; i++) {
+    VideoIn *in = v->videos[i];
+
+    if (in == nullptr || (user_id != 0 && video_in_user(in) != user_id)) {
+      continue;
+    }
+
+    pthread_mutex_lock(&v->videos_lock);
+    v->videos[i] = nullptr;
+    pthread_mutex_unlock(&v->videos_lock);
+    video_in_free(in);
+    any = true;
+  }
+
+  count_pictures(v);
+  return any;
+}
+
+// stops the sound, the pictures and the threads, the socket staying as it
+// is.
 static void stop_media(Voice *v) {
+  Voice *host = host_of(v);
+
   audio_stop(v->audio);
   v->audio = nullptr;
+  stop_pictures(v);
 
   if (v->threaded) {
     atomic_store(&v->stop, true);
@@ -840,6 +1234,9 @@ static void stop_media(Voice *v) {
     pthread_join(v->thread, nullptr);
     v->threaded = false;
   }
+
+  // their threads open pictures with the call's keys, which go next.
+  unwatch(v, 0);
 
   if (v->udp >= 0) {
     close(v->udp);
@@ -857,14 +1254,22 @@ static void stop_media(Voice *v) {
   atomic_store(&v->speaking, false);
   rtp_cipher_free(v->cipher);
   v->cipher = nullptr;
+  v->nonce = 0;
+  v->video_ssrc = v->rtx_ssrc = 0;
+  v->unwatched = false;
 
   if (v->encoder != nullptr) {
     opus_encoder_destroy(v->encoder);
     v->encoder = nullptr;
   }
 
+  // the slots its thread filled, which are the call's for a shared screen.
   for (size_t i = 0; i < STREAMS_MAX; i++) {
-    Stream *s = &v->streams[i];
+    Stream *s = &host->streams[i];
+
+    if (atomic_load(&s->writer) != v) {
+      continue;
+    }
 
     if (s->decoder != nullptr) {
       opus_decoder_destroy(s->decoder);
@@ -873,12 +1278,17 @@ static void stop_media(Voice *v) {
     atomic_store(&s->ssrc, 0);
     atomic_store(&s->user_id, 0);
     atomic_store(&s->heard_at, 0);
-    atomic_store(&s->head, 0);
-    atomic_store(&s->tail, 0);
+    atomic_store(&s->writer, nullptr);
     s->decoder = nullptr;
     s->decoding = 0;
     s->started = false;
-    s->buffering = true;
+
+    // the speakers are stopped, nothing reads what the call's own held.
+    if (v == host) {
+      atomic_store(&s->head, 0);
+      atomic_store(&s->tail, 0);
+      s->buffering = true;
+    }
   }
 
   atomic_store(&v->capture_head, 0);
@@ -937,6 +1347,7 @@ static void on_watchdog(void *ctx) {
 /* ========================================================================== */
 
 static Stream *assign(Voice *v, Snowflake user_id, uint32_t ssrc) {
+  Voice *host = host_of(v);
   Stream *free_one = nullptr;
 
   if (ssrc == 0 || user_id == 0 || user_id == v->self_id) {
@@ -944,10 +1355,11 @@ static Stream *assign(Voice *v, Snowflake user_id, uint32_t ssrc) {
   }
 
   for (size_t i = 0; i < STREAMS_MAX; i++) {
-    Stream *s = &v->streams[i];
+    Stream *s = &host->streams[i];
     uint32_t held = atomic_load(&s->ssrc);
 
-    if (held != 0 && atomic_load(&s->user_id) == user_id) {
+    if (held != 0 && atomic_load(&s->writer) == v &&
+        atomic_load(&s->user_id) == user_id) {
       // a user sends with one ssrc for sound.
       if (held != ssrc) {
         atomic_store(&s->ssrc, ssrc);
@@ -964,6 +1376,7 @@ static Stream *assign(Voice *v, Snowflake user_id, uint32_t ssrc) {
   if (free_one != nullptr) {
     atomic_store(&free_one->user_id, user_id);
     atomic_store(&free_one->heard_at, 0);
+    atomic_store(&free_one->writer, v);
     atomic_store(&free_one->ssrc, ssrc);
   }
 
@@ -971,10 +1384,13 @@ static Stream *assign(Voice *v, Snowflake user_id, uint32_t ssrc) {
 }
 
 static void unassign(Voice *v, Snowflake user_id) {
-  for (size_t i = 0; i < STREAMS_MAX; i++) {
-    Stream *s = &v->streams[i];
+  Voice *host = host_of(v);
 
-    if (atomic_load(&s->ssrc) != 0 && atomic_load(&s->user_id) == user_id) {
+  for (size_t i = 0; i < STREAMS_MAX; i++) {
+    Stream *s = &host->streams[i];
+
+    if (atomic_load(&s->ssrc) != 0 && atomic_load(&s->writer) == v &&
+        atomic_load(&s->user_id) == user_id) {
       atomic_store(&s->ssrc, 0);
     }
   }
@@ -1008,7 +1424,11 @@ static bool start_media(Voice *v, const char *ip, uint16_t port) {
     return false;
   }
 
+  int room = SOCKET_ROOM;
+
   fcntl(v->udp, F_SETFL, fcntl(v->udp, F_GETFL) | O_NONBLOCK);
+  setsockopt(v->udp, SOL_SOCKET, SO_SNDBUF, &room, sizeof room);
+  setsockopt(v->udp, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
   mark_packets(v);
   fcntl(v->wake[0], F_SETFL, fcntl(v->wake[0], F_GETFL) | O_NONBLOCK);
   fcntl(v->wake[1], F_SETFL, fcntl(v->wake[1], F_GETFL) | O_NONBLOCK);
@@ -1025,7 +1445,7 @@ static bool start_media(Voice *v, const char *ip, uint16_t port) {
 
   m->v = v;
   m->generation = v->generation;
-  m->denoise = denoise_new();
+  m->denoise = v->call == nullptr ? denoise_new() : nullptr;
   platform_random(&m->sequence, sizeof m->sequence);
   platform_random(&m->timestamp, sizeof m->timestamp);
   atomic_store(&v->stop, false);
@@ -1053,6 +1473,24 @@ static void on_ready(Voice *v, const cima_json *d) {
   }
 
   v->ssrc = (uint32_t)json_get_coerce(d, "ssrc", (uint64_t)0);
+  v->video_ssrc = v->rtx_ssrc = 0;
+
+  // the ssrcs pictures go with, for the stream the identify offered.
+  CIMA_EACH(stream, json_items(json_get(d, "streams"))) {
+    if (v->video_ssrc == 0) {
+      v->video_ssrc = (uint32_t)json_get_coerce(stream, "ssrc", (uint64_t)0);
+      v->rtx_ssrc = (uint32_t)json_get_coerce(stream, "rtx_ssrc", (uint64_t)0);
+    }
+  }
+
+  // a server that names none gives the two after the sound's.
+  if (v->video_ssrc == 0) {
+    v->video_ssrc = v->ssrc + 1;
+  }
+
+  if (v->rtx_ssrc == 0) {
+    v->rtx_ssrc = v->video_ssrc + 1;
+  }
 
   if (!start_media(v,
                    json_get_or(d, "ip", nullptr) != nullptr
@@ -1102,6 +1540,17 @@ static void on_pulse(void *ctx) {
   // another microphone or other speakers were picked.
   if (v->audio != nullptr && v->devices != devices_version()) {
     restart_audio(v);
+  }
+
+  // the pictures sent took another size, a window's as it is resized.
+  if (v->out != nullptr) {
+    uint32_t width = 0, height = 0;
+
+    video_out_size(v->out, &width, &height);
+
+    if (width != 0 && (width != v->told_width || height != v->told_height)) {
+      send_sources(v);
+    }
   }
 
   if (v->marked != devices_option(VOICE_QOS)) {
@@ -1178,6 +1627,29 @@ static void ask_microphone(Voice *v) {
   audio_ask(on_asked, p);
 }
 
+// makes what sends the pictures, once they are wanted and the call can
+// carry them.
+static void start_pictures(Voice *v) {
+  if (!v->video_wanted || v->out != nullptr || !v->described || !v->h264 ||
+      v->video_ssrc == 0) {
+    return;
+  }
+
+  VideoLink link = link_of(v);
+  VideoOut *out =
+    video_out_new(&link, v->video_ssrc, v->rtx_ssrc, &v->sending);
+
+  if (out == nullptr) {
+    return;
+  }
+
+  video_out_pause(out, v->unwatched);
+  pthread_rwlock_wrlock(&v->out_lock);
+  v->out = out;
+  pthread_rwlock_unlock(&v->out_lock);
+  count_pictures(v);
+}
+
 static void on_described(Voice *v, const cima_json *d) {
   const cima_json *key = json_get(d, "secret_key");
   uint8_t secret[32] = {};
@@ -1197,12 +1669,14 @@ static void on_described(Voice *v, const cima_json *d) {
   }
 
   int error = 0;
+  bool screen = v->call != nullptr;
 
   // a resumed call keeps its keys.
   if (v->cipher == nullptr) {
     v->cipher = rtp_cipher_new(secret);
-    v->encoder =
-      opus_encoder_create(AUDIO_RATE, 1, OPUS_APPLICATION_VOIP, &error);
+    v->encoder = opus_encoder_create(
+      AUDIO_RATE, screen ? SOUND_CHANNELS : 1,
+      screen ? OPUS_APPLICATION_AUDIO : OPUS_APPLICATION_VOIP, &error);
   }
 
   if (v->cipher == nullptr || v->encoder == nullptr) {
@@ -1210,12 +1684,22 @@ static void on_described(Voice *v, const cima_json *d) {
     return;
   }
 
-  opus_encoder_ctl(v->encoder, OPUS_SET_BITRATE(BITRATE));
-  opus_encoder_ctl(v->encoder, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
-  opus_encoder_ctl(v->encoder, OPUS_SET_INBAND_FEC(1));
-  opus_encoder_ctl(v->encoder, OPUS_SET_PACKET_LOSS_PERC(10));
+  if (screen) {
+    opus_encoder_ctl(v->encoder, OPUS_SET_BITRATE(SOUND_BITRATE));
+  }
+  else {
+    opus_encoder_ctl(v->encoder, OPUS_SET_BITRATE(BITRATE));
+    opus_encoder_ctl(v->encoder, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    opus_encoder_ctl(v->encoder, OPUS_SET_INBAND_FEC(1));
+    opus_encoder_ctl(v->encoder, OPUS_SET_PACKET_LOSS_PERC(10));
+  }
 
+  // pictures are h.264 or are not sent: it is all the encoders make.
+  const char *codec = json_get_or(d, "video_codec", nullptr);
+
+  v->h264 = codec == nullptr || strcasecmp(codec, "H264") == 0;
   dave_set_ssrc(v->dave, v->ssrc);
+  dave_set_video_ssrc(v->dave, v->video_ssrc);
   dave_selected(v->dave, (uint16_t)json_get_coerce(d, "dave_protocol_version",
                                                    (uint64_t)0));
   atomic_store(&v->keyed, true);
@@ -1226,11 +1710,110 @@ static void on_described(Voice *v, const cima_json *d) {
   v->resumes = 0;
   v->status = VOICE_CONNECTED;
   send_speaking(v, false);
+  start_pictures(v);
   send_sources(v);
+  send_wants(v);
   platform_timer_cancel(v->pulse);
   v->pulse = platform_timer(PULSE_EVERY, on_pulse, v);
   changed(v);
-  ask_microphone(v);
+
+  // a shared screen has no microphone, and plays through the call's speakers.
+  if (!screen) {
+    ask_microphone(v);
+  }
+}
+
+// the pictures `user_id` sends, as the server's op 12 tells them: the best
+// of the layers that are on, none when the camera or the share stopped.
+static void on_video(Voice *v, const cima_json *d) {
+  Snowflake user_id = snowflake_of(json_get(d, "user_id"));
+  const cima_json *streams = json_get(d, "streams");
+  uint32_t ssrc = 0, rtx_ssrc = 0;
+  int64_t best = -1;
+
+  assign(v, user_id, (uint32_t)json_get_coerce(d, "audio_ssrc", (uint64_t)0));
+  dave_add_user(v->dave, user_id);
+
+  CIMA_EACH(stream, json_items(streams)) {
+    int64_t quality = json_get_coerce(stream, "quality", (int64_t)0);
+    uint32_t its = (uint32_t)json_get_coerce(stream, "ssrc", (uint64_t)0);
+
+    if (its != 0 && quality > best && json_get_or(stream, "active", true)) {
+      best = quality;
+      ssrc = its;
+      rtx_ssrc = (uint32_t)json_get_coerce(stream, "rtx_ssrc", (uint64_t)0);
+    }
+  }
+
+  // an older server names one stream beside the sound, and no layers.
+  if (streams == nullptr) {
+    ssrc = (uint32_t)json_get_coerce(d, "video_ssrc", (uint64_t)0);
+    rtx_ssrc = (uint32_t)json_get_coerce(d, "rtx_ssrc", (uint64_t)0);
+  }
+
+  if (user_id == 0 || user_id == v->self_id) {
+    return;
+  }
+
+  // packets sent again go with the ssrc after, unless another is named.
+  if (ssrc != 0 && rtx_ssrc == 0) {
+    rtx_ssrc = ssrc + 1;
+  }
+
+  size_t slot = VIDEOS_MAX;
+
+  for (size_t i = 0; i < VIDEOS_MAX; i++) {
+    const VideoIn *in = v->videos[i];
+
+    if (in == nullptr) {
+      slot = slot == VIDEOS_MAX ? i : slot;
+    }
+    else if (video_in_user(in) == user_id) {
+      // the same pictures as before.
+      if (video_in_ssrc(in) == ssrc && video_in_rtx_ssrc(in) == rtx_ssrc) {
+        return;
+      }
+    }
+  }
+
+  unwatch(v, user_id);
+
+  if (ssrc != 0 && slot != VIDEOS_MAX) {
+    VideoLink link = link_of(v);
+    VideoIn *in = video_in_new(&link, v->ssrc, user_id, ssrc, rtx_ssrc);
+
+    pthread_mutex_lock(&v->videos_lock);
+    v->videos[slot] = in;
+    pthread_mutex_unlock(&v->videos_lock);
+    count_pictures(v);
+  }
+
+  send_wants(v);
+  changed(v);
+}
+
+// the server says which of the pictures sent anyone watches: none are
+// encoded for nobody.
+static void on_wants(Voice *v, const cima_json *d) {
+  char ssrc[12];
+
+  snprintf(ssrc, sizeof ssrc, "%u", v->video_ssrc);
+
+  const cima_json *want = json_get(d, ssrc);
+
+  if (want == nullptr) {
+    want = json_get(d, "any");
+  }
+
+  if (want == nullptr) {
+    return;
+  }
+
+  v->unwatched = json_coerce(want, (int64_t)100) == 0;
+
+  if (v->out != nullptr) {
+    video_out_pause(v->out, v->unwatched);
+  }
 }
 
 static void on_text(void *ctx, const char *data, size_t len) {
@@ -1282,9 +1865,10 @@ static void on_text(void *ctx, const char *data, size_t len) {
       dave_add_user(v->dave, snowflake_of(json_get(d, "user_id")));
       break;
     case OP_VIDEO:
-      assign(v, snowflake_of(json_get(d, "user_id")),
-             (uint32_t)json_get_coerce(d, "audio_ssrc", (uint64_t)0));
-      dave_add_user(v->dave, snowflake_of(json_get(d, "user_id")));
+      on_video(v, d);
+      break;
+    case OP_MEDIA_SINK_WANTS:
+      on_wants(v, d);
       break;
     case OP_CLIENTS_CONNECT:
       CIMA_EACH(user_id, json_items(json_get(d, "user_ids"))) {
@@ -1296,6 +1880,7 @@ static void on_text(void *ctx, const char *data, size_t len) {
       break;
     case OP_CLIENT_DISCONNECT:
       unassign(v, snowflake_of(json_get(d, "user_id")));
+      unwatch(v, snowflake_of(json_get(d, "user_id")));
 
       if (v->dave != nullptr) {
         dave_remove_user(v->dave, snowflake_of(json_get(d, "user_id")));
@@ -1461,7 +2046,31 @@ Voice *voice_new(Snowflake self_id, const VoiceEvents *e) {
   v->udp = v->wake[0] = v->wake[1] = -1;
   v->seq = -1;
   v->latency = -1;
+  v->h264 = true;
+  pthread_mutex_init(&v->send_lock, nullptr);
+  pthread_mutex_init(&v->videos_lock, nullptr);
+  pthread_rwlock_init(&v->out_lock, nullptr);
   return v;
+}
+
+Voice *voice_new_stream(Voice *call, const VoiceEvents *e) {
+  Voice *v = voice_new(call->self_id, e);
+
+  if (v == nullptr) {
+    return nullptr;
+  }
+
+  v->call = call;
+
+  for (size_t i = 0; i < SHARES_MAX; i++) {
+    if (call->shares[i] == nullptr) {
+      call->shares[i] = v;
+      return v;
+    }
+  }
+
+  voice_free(v);
+  return nullptr;
 }
 
 static void forget(Voice *v) {
@@ -1478,6 +2087,26 @@ void voice_free(Voice *v) {
 
   teardown(v);
   forget(v);
+
+  // the screens shared in a call play through it: they end with it.
+  for (size_t i = 0; i < SHARES_MAX; i++) {
+    Voice *share = v->shares[i];
+
+    if (share != nullptr) {
+      teardown(share);
+      share->status = VOICE_FAILED;
+      snprintf(share->error, sizeof share->error, "The call ended.");
+      share->call = nullptr;
+    }
+
+    if (v->call != nullptr && v->call->shares[i] == v) {
+      v->call->shares[i] = nullptr;
+    }
+  }
+
+  pthread_mutex_destroy(&v->send_lock);
+  pthread_mutex_destroy(&v->videos_lock);
+  pthread_rwlock_destroy(&v->out_lock);
   v->link->voice = nullptr;
   link_drop(v->link);
   free(v);
@@ -1501,7 +2130,10 @@ void voice_connect(Voice *v, Snowflake guild_id, Snowflake channel_id,
   v->session_id = strdup(session_id);
   v->token = strdup(token);
   v->endpoint = strdup(endpoint);
-  v->dave = dave_new(v->self_id, channel_id, &events);
+  // a shared screen's group is not its channel's: it is the session the
+  // pictures go through, one less than the id of its server.
+  v->dave = dave_new(v->self_id, v->call != nullptr ? guild_id - 1 : channel_id,
+                     &events);
   v->error[0] = '\0';
   v->no_microphone = false;
 
@@ -1518,6 +2150,7 @@ void voice_connect(Voice *v, Snowflake guild_id, Snowflake channel_id,
 void voice_disconnect(Voice *v) {
   teardown(v);
   forget(v);
+  v->video_wanted = false;
   v->channel_id = v->guild_id = 0;
   v->status = VOICE_IDLE;
   v->error[0] = '\0';
@@ -1586,4 +2219,96 @@ bool voice_speaking(const Voice *v, Snowflake user_id) {
   }
 
   return false;
+}
+
+/* ========================================================================== */
+/* pictures.                                                                  */
+/* ========================================================================== */
+
+void voice_video_start(Voice *v, const VideoSending *how) {
+  bool sending = v->out != nullptr;
+
+  // another size or pace is another encoder.
+  if (sending) {
+    stop_pictures(v);
+  }
+
+  v->video_wanted = true;
+  v->sending = *how;
+  start_pictures(v);
+
+  if (v->status == VOICE_CONNECTED) {
+    send_sources(v);
+  }
+
+  changed(v);
+}
+
+void voice_video_stop(Voice *v) {
+  bool sending = v->out != nullptr;
+
+  v->video_wanted = false;
+  stop_pictures(v);
+
+  if (sending && v->status == VOICE_CONNECTED) {
+    send_sources(v);
+  }
+
+  changed(v);
+}
+
+bool voice_video_sending(const Voice *v) {
+  return v->out != nullptr;
+}
+
+void voice_video_frame(Voice *v, const VideoFrame *f) {
+  pthread_rwlock_rdlock(&v->out_lock);
+
+  if (v->out != nullptr) {
+    video_out_frame(v->out, f);
+  }
+
+  pthread_rwlock_unlock(&v->out_lock);
+}
+
+void voice_sound(Voice *v, const float *samples, size_t frames) {
+  uint32_t head = atomic_load_explicit(&v->capture_head, memory_order_relaxed);
+  uint32_t tail = atomic_load_explicit(&v->capture_tail, memory_order_acquire);
+  size_t count = frames * SOUND_CHANNELS;
+
+  // what the media thread did not take is dropped. it looks every few
+  // milliseconds while pictures go out, and is not woken from here: its
+  // pipe may be closing.
+  if (count > CAPTURE_RING - (head - tail)) {
+    return;
+  }
+
+  for (size_t i = 0; i < count; i++) {
+    v->capture[(head + i) % CAPTURE_RING] = samples[i];
+  }
+
+  atomic_store_explicit(&v->capture_head, head + (uint32_t)count,
+                        memory_order_release);
+}
+
+static VideoIn *video_of(const Voice *v, Snowflake user_id) {
+  for (size_t i = 0; i < VIDEOS_MAX; i++) {
+    if (v->videos[i] != nullptr && video_in_user(v->videos[i]) == user_id) {
+      return v->videos[i];
+    }
+  }
+
+  return nullptr;
+}
+
+bool voice_video_from(const Voice *v, Snowflake user_id) {
+  return video_of(v, user_id) != nullptr;
+}
+
+civue_texture voice_picture(Voice *v, Snowflake user_id, uint32_t *width,
+                            uint32_t *height) {
+  VideoIn *in = video_of(v, user_id);
+
+  return in != nullptr ? picture_texture(video_in_picture(in), width, height)
+                       : 0;
 }

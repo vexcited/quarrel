@@ -144,6 +144,7 @@ set(QUARREL_CORE_SOURCES
   src/voice/h264.c
   src/voice/mictest.c
   src/voice/rtp.c
+  src/voice/video.c
   src/voice/voice.c)
 
 set(QUARREL_DARWIN_SOURCES

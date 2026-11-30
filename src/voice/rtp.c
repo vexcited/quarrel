@@ -66,33 +66,110 @@ static void nonce_of(const uint8_t counter[NONCE], uint8_t iv[12]) {
   memcpy(iv, counter, NONCE);
 }
 
-size_t rtp_seal(RtpCipher *c, const RtpHeader *h, uint32_t nonce,
-                const uint8_t *payload, size_t len, uint8_t *out, size_t cap) {
-  if (cap < len + RTP_OVERHEAD) {
+size_t rtp_seal_extended(RtpCipher *c, const RtpHeader *h, uint32_t nonce,
+                         const uint8_t *extension, size_t extension_len,
+                         const uint8_t *payload, size_t len, uint8_t *out,
+                         size_t cap) {
+  size_t clear = RTP_HEADER + (extension_len != 0 ? RTP_EXTENSION : 0);
+  size_t sealed = extension_len + len;
+
+  if (cap < clear + sealed + TAG + NONCE || extension_len % 4 != 0) {
     return 0;
   }
 
   uint8_t iv[12];
-  uint8_t *body = out + RTP_HEADER;
-  uint8_t *tail = body + len;
+  uint8_t *body = out + clear;
+  uint8_t *tail = body + sealed;
   int n = 0, m = 0;
 
-  out[0] = 0x80;
-  out[1] = h->type;
+  out[0] = extension_len != 0 ? 0x90 : 0x80;
+  out[1] = (uint8_t)(h->type | (h->marker ? 0x80 : 0));
   put16(out + 2, h->sequence);
   put32(out + 4, h->timestamp);
   put32(out + 8, h->ssrc);
+
+  if (extension_len != 0) {
+    out[RTP_HEADER] = 0xbe, out[RTP_HEADER + 1] = 0xde;
+    put16(out + RTP_HEADER + 2, (uint16_t)(extension_len / 4));
+  }
+
   put32(tail + TAG, nonce);
   nonce_of(tail + TAG, iv);
 
   bool ok =
     EVP_EncryptInit_ex(c->seal, nullptr, nullptr, nullptr, iv) == 1 &&
-    EVP_EncryptUpdate(c->seal, nullptr, &n, out, (int)RTP_HEADER) == 1 &&
-    EVP_EncryptUpdate(c->seal, body, &n, payload, (int)len) == 1 &&
-    EVP_EncryptFinal_ex(c->seal, body + n, &m) == 1 &&
+    EVP_EncryptUpdate(c->seal, nullptr, &n, out, (int)clear) == 1 &&
+    (extension_len == 0 ||
+     EVP_EncryptUpdate(c->seal, body, &n, extension, (int)extension_len) ==
+       1) &&
+    EVP_EncryptUpdate(c->seal, body + extension_len, &n, payload, (int)len) ==
+      1 &&
+    EVP_EncryptFinal_ex(c->seal, body + extension_len + n, &m) == 1 &&
     EVP_CIPHER_CTX_ctrl(c->seal, EVP_CTRL_GCM_GET_TAG, (int)TAG, tail) == 1;
 
-  return ok ? len + RTP_OVERHEAD : 0;
+  return ok ? clear + sealed + TAG + NONCE : 0;
+}
+
+size_t rtp_seal(RtpCipher *c, const RtpHeader *h, uint32_t nonce,
+                const uint8_t *payload, size_t len, uint8_t *out, size_t cap) {
+  return rtp_seal_extended(c, h, nonce, nullptr, 0, payload, len, out, cap);
+}
+
+constexpr size_t RTCP_CLEAR = 8;
+
+size_t rtcp_seal(RtpCipher *c, uint32_t nonce, const uint8_t *packet,
+                 size_t len, uint8_t *out, size_t cap) {
+  if (len < RTCP_CLEAR || cap < len + RTCP_OVERHEAD) {
+    return 0;
+  }
+
+  uint8_t iv[12];
+  uint8_t *tail = out + len;
+  int n = 0, m = 0;
+
+  memcpy(out, packet, RTCP_CLEAR);
+  put32(tail + TAG, nonce);
+  nonce_of(tail + TAG, iv);
+
+  bool ok =
+    EVP_EncryptInit_ex(c->seal, nullptr, nullptr, nullptr, iv) == 1 &&
+    EVP_EncryptUpdate(c->seal, nullptr, &n, out, (int)RTCP_CLEAR) == 1 &&
+    EVP_EncryptUpdate(c->seal, out + RTCP_CLEAR, &n, packet + RTCP_CLEAR,
+                      (int)(len - RTCP_CLEAR)) == 1 &&
+    EVP_EncryptFinal_ex(c->seal, out + RTCP_CLEAR + n, &m) == 1 &&
+    EVP_CIPHER_CTX_ctrl(c->seal, EVP_CTRL_GCM_GET_TAG, (int)TAG, tail) == 1;
+
+  return ok ? len + RTCP_OVERHEAD : 0;
+}
+
+bool rtcp_open(RtpCipher *c, const uint8_t *packet, size_t len, uint8_t *out,
+               size_t cap, size_t *out_len) {
+  if (len < RTCP_CLEAR + TAG + NONCE || len - TAG - NONCE > cap) {
+    return false;
+  }
+
+  size_t sealed = len - RTCP_CLEAR - TAG - NONCE;
+  const uint8_t *tag = packet + RTCP_CLEAR + sealed;
+  uint8_t iv[12];
+  int n = 0, m = 0;
+
+  nonce_of(tag + TAG, iv);
+  memcpy(out, packet, RTCP_CLEAR);
+
+  bool ok =
+    EVP_DecryptInit_ex(c->open, nullptr, nullptr, nullptr, iv) == 1 &&
+    EVP_DecryptUpdate(c->open, nullptr, &n, packet, (int)RTCP_CLEAR) == 1 &&
+    EVP_DecryptUpdate(c->open, out + RTCP_CLEAR, &n, packet + RTCP_CLEAR,
+                      (int)sealed) == 1 &&
+    EVP_CIPHER_CTX_ctrl(c->open, EVP_CTRL_GCM_SET_TAG, (int)TAG,
+                        (void *)tag) == 1 &&
+    EVP_DecryptFinal_ex(c->open, out + RTCP_CLEAR + n, &m) == 1;
+
+  if (ok) {
+    *out_len = RTCP_CLEAR + sealed;
+  }
+
+  return ok;
 }
 
 bool rtp_is_rtcp(const uint8_t *packet, size_t len) {
@@ -162,6 +239,7 @@ bool rtp_open(RtpCipher *c, const uint8_t *packet, size_t len, RtpHeader *h,
   memmove(out, out + extension, payload);
   *out_len = payload;
   h->type = packet[1] & 0x7f;
+  h->marker = (packet[1] & 0x80) != 0;
   h->sequence = (uint16_t)(packet[2] << 8 | packet[3]);
   h->timestamp = get32(packet + 4);
   h->ssrc = get32(packet + 8);
