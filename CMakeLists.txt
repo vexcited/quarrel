@@ -140,6 +140,7 @@ set(QUARREL_CORE_SOURCES
   src/voice/dave.c
   src/voice/denoise.c
   src/voice/devices.c
+  src/voice/frame.c
   src/voice/mictest.c
   src/voice/rtp.c
   src/voice/voice.c)
@@ -149,6 +150,7 @@ set(QUARREL_DARWIN_SOURCES
   src/platform/darwin/camera.m
   src/platform/darwin/notify.m
   src/platform/darwin/pending.m
+  src/platform/darwin/picture.m
   src/platform/darwin/qr.m
   src/platform/darwin/storage.m
   src/platform/darwin/system.m
@@ -165,7 +167,8 @@ set(QUARREL_LINUX_SOURCES
   src/platform/linux/storage.c
   src/platform/linux/system.c
   src/platform/linux/websocket.c
-  src/platform/qr.c)
+  src/platform/qr.c
+  src/voice/picture.c)
 
 set(QUARREL_WINDOWS_SOURCES
   src/platform/windows/audio.c
@@ -177,7 +180,8 @@ set(QUARREL_WINDOWS_SOURCES
   src/platform/windows/system.c
   src/platform/windows/websocket.c
   src/platform/windows/win.c
-  src/platform/qr.c)
+  src/platform/qr.c
+  src/voice/picture.c)
 
 if(APPLE)
   add_library(quarrel_core STATIC
