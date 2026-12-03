@@ -448,7 +448,6 @@ static void unicode_glyph(App *app, civue_ui *ui, const char *utf8,
   civue_vec2 center = civue_rect_center(r);
   char held[64], url[EMOJI_URL_MAX];
   const UnicodeEmoji *known = nullptr;
-  size_t svg_len;
 
   if (len < sizeof held) {
     memcpy(held, utf8, len);
@@ -460,7 +459,7 @@ static void unicode_glyph(App *app, civue_ui *ui, const char *utf8,
     emoji_url(url, known);
   }
 
-  if (known && emoji_svg(url, &svg_len)) {
+  if (known && emoji_known(url)) {
     civue_rect box =
       xywh(center.x - INLINE / 2, center.y - INLINE / 2, INLINE, INLINE);
     civue_image_info image = civue_images_get(

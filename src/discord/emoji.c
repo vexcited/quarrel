@@ -132,42 +132,72 @@ void emoji_url(char out[static EMOJI_URL_MAX], const UnicodeEmoji *emoji) {
   }
 }
 
-// every svg, unpacked once. null when they would not unpack.
-static const char *unpacked(void) {
-  static char *all;
-  static bool tried;
-
-  if (!tried) {
-    tried = true;
-    all = malloc(TWEMOJIS_LEN);
-
-    size_t got = all != nullptr
-                   ? ZSTD_decompress(all, TWEMOJIS_LEN, TWEMOJIS_PACKED,
-                                     TWEMOJIS_PACKED_LEN)
-                   : 0;
-
-    if (all != nullptr && (ZSTD_isError(got) || got != TWEMOJIS_LEN)) {
-      free(all);
-      all = nullptr;
-    }
-  }
-
-  return all;
-}
-
-const char *emoji_svg(const char *url, size_t *len) {
+static const Twemoji *twemoji_of(const char *url) {
   if (strncmp(url, "twemoji:", 8) != 0) {
     return nullptr;
   }
 
-  const Twemoji *found =
-    bsearch(url + 8, TWEMOJIS, TWEMOJIS_COUNT, sizeof *TWEMOJIS, by_twemoji);
-  const char *all = found != nullptr ? unpacked() : nullptr;
+  return bsearch(url + 8, TWEMOJIS, TWEMOJIS_COUNT, sizeof *TWEMOJIS,
+                 by_twemoji);
+}
 
-  if (all == nullptr) {
+bool emoji_known(const char *url) {
+  return twemoji_of(url) != nullptr;
+}
+
+// the blocks unpacked last, for the emoji next to one just shown.
+constexpr size_t UNPACKED_KEPT = 8;
+
+static struct {
+  char *bytes;
+  uint16_t block;
+  uint64_t used;
+} unpacked[UNPACKED_KEPT];
+
+static const char *unpack(uint16_t block) {
+  static uint64_t clock;
+  size_t oldest = 0;
+
+  clock++;
+
+  for (size_t i = 0; i < UNPACKED_KEPT; i++) {
+    if (unpacked[i].bytes != nullptr && unpacked[i].block == block) {
+      unpacked[i].used = clock;
+      return unpacked[i].bytes;
+    }
+
+    if (unpacked[i].used < unpacked[oldest].used) {
+      oldest = i;
+    }
+  }
+
+  const TwemojiBlock *b = &TWEMOJI_BLOCKS[block];
+  char *bytes = malloc(b->unpacked);
+  size_t got = bytes != nullptr ? ZSTD_decompress(bytes, b->unpacked,
+                                                  TWEMOJIS_PACKED + b->at,
+                                                  b->len)
+                                : 0;
+
+  if (bytes == nullptr || ZSTD_isError(got) || got != b->unpacked) {
+    free(bytes);
+    return nullptr;
+  }
+
+  free(unpacked[oldest].bytes);
+  unpacked[oldest].bytes = bytes;
+  unpacked[oldest].block = block;
+  unpacked[oldest].used = clock;
+  return bytes;
+}
+
+const char *emoji_svg(const char *url, size_t *len) {
+  const Twemoji *found = twemoji_of(url);
+  const char *block = found != nullptr ? unpack(found->block) : nullptr;
+
+  if (block == nullptr) {
     return nullptr;
   }
 
   *len = found->len;
-  return all + found->at;
+  return block + found->at;
 }

@@ -27,17 +27,23 @@ extern const UnicodeEmojiName UNICODE_EMOJI_NAMES[];
 extern const size_t UNICODE_EMOJI_NAMES_COUNT;
 
 // twemoji's svgs, sorted by their names: the codepoints in hex between
-// dashes, and where each is in all of them one after the other, which the
-// binary holds as one zstd frame. made by the build.
+// dashes, their block and where each is in it. a block is svgs one after the
+// other, a zstd frame of its own in TWEMOJIS_PACKED. made by the build.
 typedef struct {
   const char *name;
+  uint16_t block;
   uint32_t at, len;
 } Twemoji;
 
+typedef struct {
+  uint32_t at, len, unpacked;
+} TwemojiBlock;
+
 extern const Twemoji TWEMOJIS[];
 extern const size_t TWEMOJIS_COUNT;
-extern const unsigned char *const TWEMOJIS_PACKED;
-extern const size_t TWEMOJIS_PACKED_LEN, TWEMOJIS_LEN;
+extern const TwemojiBlock TWEMOJI_BLOCKS[];
+extern const size_t TWEMOJI_BLOCKS_COUNT;
+extern const unsigned char TWEMOJIS_PACKED[];
 
 constexpr size_t EMOJI_URL_MAX = 64;
 
@@ -60,8 +66,10 @@ const UnicodeEmoji *const *emoji_picker_order(size_t *count);
 [[gnu::pure]] const UnicodeEmoji *emoji_by_utf8(const char *utf8);
 // an url civue's images read with emoji_svg, never fetched.
 void emoji_url(char out[static EMOJI_URL_MAX], const UnicodeEmoji *emoji);
-// the svg of an url of emoji_url, null for another url. the first unpacks
-// them all, held until exit.
+// whether `url` is one of emoji_url that has an svg.
+[[gnu::pure]] bool emoji_known(const char *url);
+// the svg of an url of emoji_url, null for another url. it lasts until a few
+// other blocks were unpacked, so it is copied at once. main thread only.
 const char *emoji_svg(const char *url, size_t *len);
 
 #endif

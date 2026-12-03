@@ -564,7 +564,6 @@ static void pill(Flow *f, Run r, const char *s, civue_color ground) {
 static bool twemoji(Flow *f, const Run *r, const char *s, size_t n) {
   const UnicodeEmoji *known = emoji_by_utf8(s);
   char url[EMOJI_URL_MAX];
-  size_t len;
 
   if (known == nullptr) {
     return false;
@@ -572,7 +571,7 @@ static bool twemoji(Flow *f, const Run *r, const char *s, size_t n) {
 
   emoji_url(url, known);
 
-  if (emoji_svg(url, &len) == nullptr) {
+  if (!emoji_known(url)) {
     return false;
   }
 
