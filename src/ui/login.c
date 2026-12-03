@@ -134,9 +134,15 @@ static bool password_field(App *app, civue_id id, char **value) {
       for (uint32_t i = 0; i < ui->input.keys.len; i++) {
         civue_key_press press = ui->input.keys.v[i];
         bool command = press.mods & CIVUE_MOD_CMD;
+#ifdef __APPLE__
+        bool word = press.mods & (CIVUE_MOD_CMD | CIVUE_MOD_ALT);
+#else
+        bool word = command;
+#endif
 
+        // a password is one word, as in a browser.
         if (press.key == CIVUE_KEY_BACKSPACE && *value) {
-          if (command) {
+          if (word) {
             **value = 0;
           }
           else {
