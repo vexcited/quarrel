@@ -219,6 +219,11 @@ static bool on_body(void *userdata, const cilent_response *,
   return true;
 }
 
+// a transfer cancelled while nothing arrives stops all the same.
+static bool on_idle(void *userdata) {
+  return !atomic_load(&((Job *)userdata)->cancelled);
+}
+
 // reads the file for the transfer and keeps count of where it is.
 static bool read_file(void *userdata, uint64_t offset, uint8_t *data,
                       size_t cap, size_t *got) {
@@ -322,7 +327,9 @@ static void perform(void *arg) {
   }
   else {
     job->error = cilent_stream(client, &request,
-                               (cilent_sink){.userdata = job, .write = on_body},
+                               (cilent_sink){.userdata = job,
+                                             .write = on_body,
+                                             .idle = on_idle},
                                &job->response, &job->message);
   }
 
