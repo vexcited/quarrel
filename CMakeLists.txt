@@ -167,7 +167,6 @@ set(QUARREL_LINUX_SOURCES
   src/platform/linux/camera.c
   src/platform/linux/codec.c
   src/platform/linux/loop.c
-  src/platform/linux/memory.c
   src/platform/linux/notify.c
   src/platform/linux/pipe.c
   src/platform/linux/screen.c
@@ -350,6 +349,11 @@ add_executable(quarrel
   src/ui/widgets.c)
 target_link_libraries(quarrel PRIVATE quarrel_core hcaptcha::civue)
 target_compile_options(quarrel PRIVATE ${QUARREL_C2Y} -Wall -Wextra)
+
+# nothing calls into memory.c, a static library would leave its constructor out.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(quarrel PRIVATE src/platform/linux/memory.c)
+endif()
 
 civue_icons(quarrel)
 
