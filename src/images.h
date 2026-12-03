@@ -10,7 +10,9 @@
 /*   civue_image_info avatar = civue_images_get(images, ui, url, 80);         */
 /* ========================================================================== */
 
-// one for the app. freed with civue_images_free, before http_shutdown.
+// one for the app, which also draws discord's lottie stickers.
 civue_images *images_new(void);
+// before http_shutdown.
+void images_free(civue_images *im);
 
 #endif

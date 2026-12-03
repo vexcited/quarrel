@@ -311,12 +311,22 @@ char *cdn_sticker(char out[static CDN_URL_MAX], Snowflake sticker_id,
       more = "";
       break;
 
+    case STICKER_LOTTIE:
+      break;
+
     default:
       return empty(out);
   }
 
   if (sticker_id == 0) {
     return empty(out);
+  }
+
+  // the media proxy has no image of it.
+  if (format == STICKER_LOTTIE) {
+    snprintf(out, CDN_URL_MAX, CDN_BASE "/stickers/%" PRIu64 ".json",
+             sticker_id);
+    return out;
   }
 
   snprintf(out, CDN_URL_MAX, MEDIA_BASE "/stickers/%" PRIu64 ".%s?size=%u%s",

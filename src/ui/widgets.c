@@ -109,7 +109,8 @@ bool sticker_fill(App *app, Snowflake sticker_id, uint8_t format, bool animated,
   // the client asks for twice the points at most.
   uint32_t asked = (uint32_t)ceil(side * fmin(ui->scale, 2));
   uint32_t pixels = (uint32_t)ceil(side * ui->scale);
-  bool moves = format == STICKER_APNG || format == STICKER_GIF;
+  bool moves = format == STICKER_APNG || format == STICKER_GIF ||
+               format == STICKER_LOTTIE;
   civue_image_info image = {};
   char url[CDN_URL_MAX];
 

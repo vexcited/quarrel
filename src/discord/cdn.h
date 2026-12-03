@@ -84,7 +84,8 @@ typedef enum : uint8_t {
 } StickerFormat;
 
 // a sticker as an image, every frame of one that moves when `animated`,
-// else its first. "" for lottie ones, which are no image.
+// else its first. a lottie one is its json, the same for both, that
+// images_new draws.
 char *cdn_sticker(char out[static CDN_URL_MAX], Snowflake sticker_id,
                   StickerFormat format, uint32_t size, bool animated);
 

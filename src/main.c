@@ -366,7 +366,7 @@ int main() {
   server_ui_free(&app);
   alerts_free();
   roster_free(app.roster);
-  civue_images_free(app.images);
+  images_free(app.images);
   http_shutdown();
 
   free(app.login);

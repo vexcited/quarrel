@@ -10,6 +10,7 @@
 #include "discord/tags.h"
 #include "discord/templates.h"
 #include "http.h"
+#include "lottie.h"
 
 constexpr size_t IMAGES_MAX_DOWNLOAD = 32u << 20;
 
@@ -98,14 +99,21 @@ static void cancel(void *, uint64_t op) {
 }
 
 civue_images *images_new(void) {
+  lottie_init();
   images = civue_images_new(&(civue_images_options){
     .fetch = fetch,
     .cancel = cancel,
     .bytes_of = held,
+    .decode = lottie_frames,
     .disk_name = "quarrel",
     // a screen of attachments is a few tens of megabytes. what scrolled
     // away comes back from the disk cache.
     .memory_bytes = 64u << 20,
   });
   return images;
+}
+
+void images_free(civue_images *im) {
+  civue_images_free(im);
+  lottie_term();
 }

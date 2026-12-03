@@ -1325,8 +1325,8 @@ void sticker_in_message(App *app, civue_id id, const Message *m, size_t index,
       }
     }
 
-    // a lottie sticker is no image: its name stands for it.
-    if (sticker->format == STICKER_LOTTIE || sticker->format == 0) {
+    // its name stands for one of a format discord did not tell.
+    if (sticker->format == 0) {
       div(flex, flex_col, items_center, justify_center, gap(2), size(full),
           px(2), rounded(lg), bg(k->surface), text_color(k->muted)) {
         icon(mingcute, sticker_fill, size(8));
@@ -1510,10 +1510,9 @@ void sticker_info(App *app, Channel *c) {
       div(flex, flex_col, gap(2), p(4)) {
         div(flex, items_center, gap(px(10))) {
           div(flex, items_center, justify_center, size(px(48)), flex_shrink_0) {
-            // a lottie sticker is no image.
             if (!sticker_fill(app, item->id, item->format, ui->window_focused,
                               1) &&
-                (item->format == STICKER_LOTTIE || item->format == 0)) {
+                item->format == 0) {
               icon(mingcute, sticker_fill, size(8), text_color(k->muted));
             }
           }

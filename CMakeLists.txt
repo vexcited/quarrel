@@ -109,6 +109,7 @@ endif()
 set(QUARREL_CORE_SOURCES
   src/http.c
   src/images.c
+  src/lottie.c
   src/sounds.c
   src/sound_files.c
   src/discord/admin.c
@@ -334,6 +335,9 @@ target_link_libraries(quarrel_core PUBLIC PkgConfig::ZSTD)
 include(cmake/voice.cmake)
 target_link_libraries(quarrel_core PUBLIC
   quarrel_dave quarrel_rnnoise OpenSSL::Crypto PkgConfig::OPUS)
+
+include(cmake/lottie.cmake)
+target_link_libraries(quarrel_core PUBLIC quarrel_thorvg)
 
 set(HCAPTCHA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(hcaptcha-civue)
