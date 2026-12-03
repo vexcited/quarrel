@@ -8,6 +8,7 @@
 
 #include <civue/dsl.h>
 
+#include "components.h"
 #include "discord/cdn.h"
 #include "http.h"
 #include "videos.h"
@@ -31,6 +32,14 @@ constexpr float CONTROLS_TIME_MIN = 250;
 // move and still be a click that zooms back out.
 constexpr float ZOOM = 2.5f;
 constexpr float ZOOM_CLICK = 20;
+// the sizes kept of media discord gave none for, the oldest replaced first.
+constexpr uint32_t SEEN_MOST = 512;
+
+typedef struct {
+  uint64_t key;
+  uint32_t width, height;
+  bool failed;
+} Seen;
 
 typedef struct {
   civue_id id;
@@ -54,8 +63,6 @@ struct Media {
   Snowflake message_id, author_id, guild_id;
   char author[128];
   int64_t sent_at;
-  // where a video the chat played goes on from, once, -1 for its start.
-  double resume_at;
   // an image zoomed in, and where its top left is.
   bool zoomed;
   civue_vec2 pan;
@@ -64,6 +71,16 @@ struct Media {
   // the menu a right click opened over the media, and where.
   bool menu_open;
   civue_vec2 menu_at;
+
+  // the player over the whole screen, 0 for none. the window went fullscreen
+  // for it when it was not already, and was seen so.
+  civue_id full_id;
+  bool made_full, seen_full;
+
+  Seen seen[SEEN_MOST];
+  uint32_t next_seen;
+  // bumped by what was seen, for the memos of the messages that show it.
+  uint64_t seen_version;
 };
 
 static struct Media *media_of(App *app) {
@@ -120,6 +137,18 @@ static Player *player_of(App *app, civue_id id, Snowflake message_id,
   return p;
 }
 
+// what a player shows now. a length the system guessed, as it does for an
+// ogg it streams, is never shorter than what played.
+static civue_video_info video_frame(civue_ui *ui, civue_video *video) {
+  civue_video_info v = civue_video_frame(ui, video);
+
+  if (v.duration > 0 && v.time > v.duration) {
+    v.duration = v.time;
+  }
+
+  return v;
+}
+
 static void player_drop(App *app, civue_id id) {
   struct Media *m = media_of(app);
 
@@ -132,16 +161,41 @@ static void player_drop(App *app, civue_id id) {
   }
 }
 
+static void fullscreen_enter(App *app, civue_id player) {
+  civue_ui *ui = civue_ui_current();
+  struct Media *m = media_of(app);
+
+  m->full_id = player;
+  m->seen_full = false;
+  // a window the user made fullscreen stays so after.
+  m->made_full = !ui->window_fullscreen;
+  ui->toggle_fullscreen = m->made_full;
+  // space goes to the video, not to the composer.
+  ui->focus = 0;
+}
+
+static void fullscreen_leave(App *app) {
+  civue_ui *ui = civue_ui_current();
+  struct Media *m = media_of(app);
+
+  if (m->made_full && ui->window_fullscreen) {
+    ui->toggle_fullscreen = true;
+  }
+
+  m->full_id = 0;
+  m->made_full = m->seen_full = false;
+}
+
 uint64_t media_live(App *app, Snowflake message_id) {
   struct Media *m = media_of(app);
 
   for (uint32_t i = 0; i < m->players.len; i++) {
     if (m->players.v[i].message_id == message_id) {
-      return civue_ui_current()->frames;
+      return civue_ui_current()->frames << 20 ^ m->seen_version;
     }
   }
 
-  return 0;
+  return m->seen_version;
 }
 
 void media_sweep(App *app) {
@@ -164,6 +218,64 @@ void media_sweep(App *app) {
 }
 
 /* ========================================================================== */
+/* sizes seen of media discord gave none for.                                 */
+/* ========================================================================== */
+
+static uint32_t longest(uint32_t w, uint32_t h) {
+  return w > h ? w : h;
+}
+
+// an url without the query that signs it, which changes while the file does
+// not.
+static uint64_t seen_key(const char *url) {
+  return civue_hash(url, strcspn(url, "?#"));
+}
+
+static Seen *seen_find(struct Media *m, uint64_t key) {
+  for (uint32_t i = 0; i < SEEN_MOST; i++) {
+    if (m->seen[i].key == key) {
+      return &m->seen[i];
+    }
+  }
+
+  return nullptr;
+}
+
+MediaSeen media_seen(App *app, const char *url) {
+  Seen *s = url ? seen_find(media_of(app), seen_key(url)) : nullptr;
+
+  return s ? (MediaSeen){s->width, s->height, s->failed} : (MediaSeen){};
+}
+
+// what a frame saw of `url`. a picture may come smaller than it is, so only
+// a larger size is kept: what was shown at it never shrinks it again.
+static void seen_put(App *app, const char *url, uint32_t width,
+                     uint32_t height, bool failed) {
+  struct Media *m = media_of(app);
+
+  if (url == nullptr || (!failed && (width == 0 || height == 0))) {
+    return;
+  }
+
+  uint64_t key = seen_key(url);
+  Seen *s = seen_find(m, key);
+
+  if (s && (s->failed || (!failed && longest(width, height) <=
+                                       longest(s->width, s->height)))) {
+    return;
+  }
+
+  if (s == nullptr) {
+    s = &m->seen[m->next_seen];
+    m->next_seen = (m->next_seen + 1) % SEEN_MOST;
+  }
+
+  *s = (Seen){key, width, height, failed};
+  m->seen_version++;
+  civue_request_repaint(civue_ui_current());
+}
+
+/* ========================================================================== */
 /* pictures.                                                                  */
 /* ========================================================================== */
 
@@ -174,13 +286,20 @@ static bool moving(void) {
 }
 
 // the picture of `item` for `w` by `h` points: the media proxy's still of a
-// video, every frame of an animated image that plays.
+// video, every frame of an animated image that plays. a picture discord gave
+// no size for is one the proxy may not read, it comes from the file.
 static void picture_url(char out[static CDN_URL_MAX], const MediaItem *item,
                         float w, float h, bool playing) {
   civue_ui *ui = civue_ui_current();
   const char *from = item->kind == MEDIA_IMAGE ? item->proxy_url : item->poster;
   uint32_t pw = (uint32_t)fminf(ceilf(w * ui->scale), 4096);
   uint32_t ph = (uint32_t)fminf(ceilf(h * ui->scale), 4096);
+
+  if (item->kind == MEDIA_IMAGE && item->unsized && item->url &&
+      strlen(item->url) < CDN_URL_MAX) {
+    strcpy(out, item->url);
+    return;
+  }
 
   from = from ? from : item->kind == MEDIA_IMAGE ? item->url : nullptr;
 
@@ -214,24 +333,62 @@ static void cover(civue_rect r, uint32_t w, uint32_t h, float uv[4]) {
   uv[3] = 1 - cut_y;
 }
 
-// the picture over `r`, cut to its shape. false while it loads.
-static bool picture(App *app, const char *url, civue_rect r, float radius,
-                    bool animated) {
+// the picture over `r`, cut to its shape, decoded `pixels` on its longest
+// side or as large as `r` when 0.
+static civue_image_info picture_at(App *app, const char *url, civue_rect r,
+                                   float radius, bool animated,
+                                   uint32_t pixels) {
   civue_ui *ui = civue_ui_current();
   double side = fmax(civue_rect_w(r), civue_rect_h(r));
-  uint32_t pixels = (uint32_t)fmin(ceil(side * ui->scale), 4096);
+
+  pixels = pixels ? pixels : (uint32_t)fmin(ceil(side * ui->scale), 4096);
+
   civue_image_info image =
     animated ? civue_images_get_animated(app->images, ui, url, pixels)
              : civue_images_get(app->images, ui, url, pixels);
   float uv[4];
 
-  if (image.state != CIVUE_IMAGE_READY || image.height == 0) {
-    return false;
+  if (image.state == CIVUE_IMAGE_READY && image.height != 0) {
+    cover(r, image.width, image.height, uv);
+    civue_image(ui, image.texture, r, uv, 1, radius, false);
   }
 
-  cover(r, image.width, image.height, uv);
-  civue_image(ui, image.texture, r, uv, 1, radius, false);
-  return true;
+  return image;
+}
+
+// false while it loads.
+static bool picture(App *app, const char *url, civue_rect r, float radius,
+                    bool animated) {
+  civue_image_info image = picture_at(app, url, r, radius, animated, 0);
+
+  return image.state == CIVUE_IMAGE_READY && image.height != 0;
+}
+
+// the picture of an image `item` from `url`. the size of one discord gave
+// none for is learnt from it, and one the media proxy failed comes from the
+// file.
+static bool item_picture(App *app, const MediaItem *item, const char *url,
+                         civue_rect r, float radius, bool animated,
+                         uint32_t pixels) {
+  civue_image_info image = picture_at(app, url, r, radius, animated, pixels);
+
+  if (item->unsized) {
+    seen_put(app, item->url, image.width, image.height,
+             image.state == CIVUE_IMAGE_FAILED);
+  }
+  else if (image.state == CIVUE_IMAGE_FAILED && item->url) {
+    image = picture_at(app, item->url, r, radius, animated, pixels);
+  }
+
+  return image.state == CIVUE_IMAGE_READY && image.height != 0;
+}
+
+// what a player shows of a video discord gave no size for.
+static void video_seen(App *app, const MediaItem *item,
+                       const civue_video_info *v) {
+  if (item->unsized) {
+    seen_put(app, item->url, v->width, v->height, false);
+  }
 }
 
 // a video's picture over `r`, cut to its shape.
@@ -274,18 +431,57 @@ static void format_time(double seconds, double as, char *out, size_t cap) {
   }
 }
 
-static bool control_button(civue_id id, civue_icon glyph_icon) {
+static bool glyph_button(civue_id id, civue_icon glyph_icon, civue_color color,
+                         civue_color hot) {
   bool pressed = false;
 
   div(key(id), flex, items_center, justify_center, flex_shrink_0, size(8),
-      text_color(rgb(0xdbdbde)), hover(text_color(CIVUE_WHITE)),
-      cursor_pointer) {
+      text_color(color), hover(text_color(hot)), cursor_pointer) {
     pressed = button().activated;
     civue_node_icon(civue_ui_current(), glyph_icon,
                     &CIVUE_NODE_STYLE(.w = civue_px(24), .h = civue_px(24)));
   }
 
   return pressed;
+}
+
+static bool control_button(civue_id id, civue_icon glyph_icon) {
+  return glyph_button(id, glyph_icon, rgb(0xdbdbde), CIVUE_WHITE);
+}
+
+// where a seek went, shown until the player gets there.
+typedef struct {
+  double to, until;
+} Seeking;
+
+// a slider over the open node, known by `id`, that seeks `video`, which is
+// null before it plays. answers where the video is shown to be.
+static double seeking(civue_id id, civue_video *video,
+                      const civue_video_info *v, bool *hot) {
+  civue_ui *ui = civue_ui_current();
+  Seeking *s = civue_memory(ui, id_in(id, "seeking"), sizeof *s, nullptr);
+  double length = v->duration > 0 ? v->duration : 1;
+
+  if (fabs(v->time - s->to) < .25) {
+    s->until = 0;
+  }
+
+  // the time lags a drag, every frame would seek again from it otherwise.
+  double at = ui->now < s->until ? s->to : v->time;
+  civue_slider_state state = slider(at, 0, length, 0, 0);
+
+  if (state.changed && video && v->duration > 0) {
+    civue_video_seek(video, state.value);
+    at = s->to = state.value;
+    s->until = ui->now + 2;
+  }
+
+  if (state.response.dragging && ui->now < s->until) {
+    s->until = ui->now + 2;
+  }
+
+  *hot = state.response.hovered || state.response.dragging;
+  return at;
 }
 
 // the bar a video seeks with: what played, what loaded and what is left.
@@ -296,19 +492,13 @@ static void seek_bar(App *app, civue_id id, civue_video *video,
 
   div(key(id), flex_1, min_w(0), h(8), flex, items_center, px(1),
       cursor_pointer) {
-    civue_slider_state state = slider(v->time, 0, length, 0, 0);
-    double at = state.changed ? state.value : v->time;
-
-    if (state.changed && v->duration > 0) {
-      civue_video_seek(video, state.value);
-    }
-
+    bool hot;
+    double at = seeking(id, video, v, &hot);
     civue_rect track = content();
     double mid = (track.y0 + track.y1) / 2;
     double span = track.x1 - track.x0;
     double played = track.x0 + fmin(at / length, 1) * span;
     double loaded = track.x0 + fmin(v->buffered / length, 1) * span;
-    bool hot = state.response.hovered || state.response.dragging;
     float grab =
       civue_animate(civue_ui_current(), id_in(id, "grab"), hot ? 5 : 0, .25f);
 
@@ -327,13 +517,15 @@ static void seek_bar(App *app, civue_id id, civue_video *video,
 }
 
 // the volume: a press mutes, the slider beside it shows while hovered.
-static void volume(civue_id id, civue_video *video, const civue_video_info *v) {
+// `video` is null before it plays, when it does nothing.
+static void volume(civue_id id, civue_video *video, const civue_video_info *v,
+                   civue_color color, civue_color hot) {
   civue_ui *ui = civue_ui_current();
   bool *open = civue_memory(ui, id_in(id, "open"), sizeof *open, nullptr);
   bool silent = v->muted || v->volume <= 0;
 
   div(key(id), flex, items_center, flex_shrink_0) {
-    if (*open) {
+    if (*open && video) {
       div(key(id_in(id, "slider")), w(px(64)), h(8), ml(1), flex, items_center,
           cursor_pointer) {
         float level = v->muted ? 0 : v->volume;
@@ -351,7 +543,7 @@ static void volume(civue_id id, civue_video *video, const civue_video_info *v) {
 
         fill(civue_rect_from(track.x0, mid - 3, track.x1, mid + 3),
              rgba(0x9799a14d), 3);
-        fill(civue_rect_from(track.x0, mid - 3, x, mid + 3), CIVUE_WHITE, 3);
+        fill(civue_rect_from(track.x0, mid - 3, x, mid + 3), hot, 3);
       }
     }
 
@@ -359,7 +551,7 @@ static void volume(civue_id id, civue_video *video, const civue_video_info *v) {
                             : v->volume < .5f ? CIVUE_ICON(mingcute, volume_low_fill)
                                               : CIVUE_ICON(mingcute, volume_fill);
 
-    if (control_button(id_in(id, "button"), glyph_icon)) {
+    if (glyph_button(id_in(id, "button"), glyph_icon, color, hot) && video) {
       civue_video_set_muted(video, !silent);
 
       if (silent && v->volume <= 0) {
@@ -380,12 +572,12 @@ static void toggle_play(civue_video *video, const civue_video_info *v) {
   }
 }
 
-// play, the time, the bar, the volume and, when `expand`, the button that
-// opens the viewer, along the bottom of the open node. true when that
-// button was pressed.
+// play, the time, the bar, the volume and the button that takes the screen,
+// or gives it back when `full`, along the bottom of the open node. true when
+// that button was pressed.
 static bool controls(App *app, civue_id id, civue_video *video,
-                     const civue_video_info *v, bool expand, float radius) {
-  bool expanded = false;
+                     const civue_video_info *v, bool full, float radius) {
+  bool toggled = false;
   char now[16], total[16], line[40];
 
   format_time(v->time, v->duration, now, sizeof now);
@@ -420,15 +612,14 @@ static bool controls(App *app, civue_id id, civue_video *video,
     }
 
     seek_bar(app, id_in(id, "seek"), video, v);
-    volume(id_in(id, "volume"), video, v);
+    volume(id_in(id, "volume"), video, v, rgb(0xdbdbde), CIVUE_WHITE);
 
-    if (expand &&
-        control_button(id_in(id, "expand"), CIVUE_ICON(mingcute, fullscreen_fill))) {
-      expanded = true;
-    }
+    toggled = control_button(id_in(id, "fullscreen"),
+                             full ? CIVUE_ICON(mingcute, fullscreen_exit_fill)
+                                  : CIVUE_ICON(mingcute, fullscreen_fill));
   }
 
-  return expanded;
+  return toggled;
 }
 
 // whether the controls of a video over `r` show: while it is paused, and
@@ -454,6 +645,218 @@ static bool controls_shown(civue_id id, civue_rect r, const civue_video_info *v,
   }
 
   return shown;
+}
+
+/* ========================================================================== */
+/* sounds: discord's audio attachment, and its voice message.                 */
+/* ========================================================================== */
+
+constexpr float AUDIO_WIDTH = 432;
+constexpr float VOICE_WIDTH = 400;
+// a voice message's bars, the room between them, and how tall they get.
+constexpr float WAVE_BAR = 3;
+constexpr float WAVE_GAP = 2;
+constexpr float WAVE_HEIGHT = 24;
+// how often the time moves while a sound plays, no picture waking the
+// window.
+constexpr double AUDIO_TICK = .25;
+
+// a voice message's loudness as bars, those played lit. a press seeks.
+static void waveform(App *app, civue_id id, civue_video *video,
+                     const civue_video_info *v, const MediaAudio *a) {
+  const Look *k = &app->look;
+
+  div(key(id), flex_1, min_w(0), h(px(WAVE_HEIGHT)), cursor_pointer) {
+    bool hot;
+    double at = seeking(id, video, v, &hot);
+    double played = v->duration > 0 ? at / v->duration : 0;
+    civue_rect r = content();
+    double mid = (r.y0 + r.y1) / 2;
+    size_t bars = (size_t)fmax(
+      floor((civue_rect_w(r) + WAVE_GAP) / (WAVE_BAR + WAVE_GAP)), 1);
+
+    for (size_t i = 0; i < bars; i++) {
+      // the loudest of what the bar stands for.
+      size_t from = i * a->nwaveform / bars;
+      size_t to = (i + 1) * a->nwaveform / bars;
+      uint8_t loud = 0;
+
+      for (size_t j = from; j < a->nwaveform && (j < to || j == from); j++) {
+        loud = a->waveform[j] > loud ? a->waveform[j] : loud;
+      }
+
+      double height = fmax(WAVE_BAR, loud / 255.0 * WAVE_HEIGHT);
+      double x = r.x0 + (double)i * (WAVE_BAR + WAVE_GAP);
+      bool lit = ((double)i + .5) / (double)bars <= played;
+
+      fill(civue_rect_from(x, mid - height / 2, x + WAVE_BAR, mid + height / 2),
+           lit ? k->strong : hot ? k->muted : k->faint, WAVE_BAR / 2);
+    }
+  }
+}
+
+// a pill with play, the waveform, the time and the volume. true when play
+// was pressed.
+static bool voice_message(App *app, civue_id id, civue_video *video,
+                          const civue_video_info *v, const MediaAudio *a) {
+  const Look *k = &app->look;
+  bool play = false;
+  char time[16];
+
+  // its length until it plays.
+  format_time(v->playing || v->time > 0 ? v->time : v->duration, v->duration,
+              time, sizeof time);
+
+  div(flex, items_center, gap(2), w(full), h(px(56)), px(3), rounded(full),
+      bg(k->surface), border(1), border_color(k->border)) {
+    div(key(id_in(id, "play")), flex, items_center, justify_center,
+        flex_shrink_0, size(8), rounded(full), bg(k->primary),
+        hover(bg(k->primary_hover)), text_color(k->on_primary),
+        cursor_pointer) {
+      play = button().activated;
+      civue_node_icon(civue_ui_current(),
+                      v->playing ? CIVUE_ICON(mingcute, pause_fill)
+                                 : CIVUE_ICON(mingcute, play_fill),
+                      &CIVUE_NODE_STYLE(.w = civue_px(18), .h = civue_px(18)));
+    }
+
+    if (v->state == CIVUE_VIDEO_FAILED) {
+      text("This cannot be played here.", flex_1, truncate,
+           text_size(px(13)), text_color(k->muted));
+    }
+    else {
+      waveform(app, id_in(id, "wave"), video, v, a);
+    }
+
+    text(time, flex_shrink_0, font_mono, text_size(px(12)),
+         line_height(px(16)), text_color(k->muted));
+    volume(id_in(id, "volume"), video, v, k->subtle, k->strong);
+  }
+
+  return play;
+}
+
+// the file's name and size over a bar with play, the time, the seek bar and
+// the volume. true when play was pressed.
+static bool audio_card(App *app, civue_id id, civue_video *video,
+                       const civue_video_info *v, const MediaAudio *a) {
+  const Look *k = &app->look;
+  bool play = false;
+  char size[32], now[16], total[16], line[40];
+
+  format_bytes(a->size, size, sizeof size);
+  format_time(v->time, v->duration, now, sizeof now);
+
+  if (v->duration > 0) {
+    format_time(v->duration, v->duration, total, sizeof total);
+  }
+  else {
+    snprintf(total, sizeof total, "-:--");
+  }
+
+  snprintf(line, sizeof line, "%s/%s", now, total);
+
+  div(flex, flex_col, gap(2), w(full), p(4), rounded(lg), bg(k->surface),
+      border(1), border_color(k->border)) {
+    div(flex, items_center, gap(2), min_w(0)) {
+      icon(mingcute, music_fill, size(8), flex_shrink_0,
+           text_color(k->subtle));
+
+      div(flex, flex_col, flex_1, min_w(0)) {
+        div(key(id_in(id, "name")), text_color(k->link), cursor_pointer) {
+          if (button().activated && a->url) {
+            civue_open_url(a->url);
+          }
+
+          text(a->filename ? a->filename : "audio", truncate);
+        }
+
+        text(size, text_size(px(12)), line_height(px(16)),
+             text_color(k->muted));
+      }
+    }
+
+    div(flex, items_center, gap(1), h(px(CONTROLS_HEIGHT)), px(1),
+        rounded(md), bg(rgba(0x00000099))) {
+      civue_icon state = v->ended     ? CIVUE_ICON(mingcute, refresh_anticlockwise_1_fill)
+                         : v->playing ? CIVUE_ICON(mingcute, pause_fill)
+                                      : CIVUE_ICON(mingcute, play_fill);
+
+      play = control_button(id_in(id, "play"), state);
+
+      if (v->state == CIVUE_VIDEO_FAILED) {
+        text("This cannot be played here.", flex_1, truncate, mx(1),
+             text_size(px(13)), text_color(CIVUE_WHITE));
+      }
+      else {
+        text(line, flex_shrink_0, mx(1), font_mono, text_size(px(12)),
+             line_height(px(16)), text_color(CIVUE_WHITE));
+        seek_bar(app, id_in(id, "seek"), video, v);
+      }
+
+      volume(id_in(id, "volume"), video, v, rgb(0xdbdbde), CIVUE_WHITE);
+    }
+  }
+
+  return play;
+}
+
+void media_audio(App *app, civue_id id, Snowflake message_id,
+                 const MediaAudio *a) {
+  const Look *k = &app->look;
+  civue_ui *ui = civue_ui_current();
+  bool voice = a->nwaveform != 0;
+  // made once played, as a video is.
+  Player *p = player_find(app, id);
+  civue_video *video =
+    p ? player_of(app, id, message_id, a->url, nullptr)->video : nullptr;
+  civue_video_info v = video ? video_frame(ui, video)
+                             : (civue_video_info){.volume = 1};
+  bool play = false;
+
+  // a player that failed tells nothing more.
+  if (v.state == CIVUE_VIDEO_FAILED) {
+    v = (civue_video_info){.state = CIVUE_VIDEO_FAILED, .volume = 1};
+  }
+
+  // an ogg says how long it is only once read to its end.
+  v.duration = v.duration > 0 ? v.duration : a->duration;
+
+  if (v.playing) {
+    civue_request_repaint_after(ui, AUDIO_TICK);
+  }
+
+  div(key(id), relative, w(full), max_w(px(voice ? VOICE_WIDTH : AUDIO_WIDTH))) {
+    if (a->spoiler && !app_revealed(app, id)) {
+      div(flex, items_center, justify_center, w(full),
+          h(px(voice ? 56 : 102)), rounded(px(voice ? 28 : 8)),
+          bg(k->surface), border(1), border_color(k->border),
+          cursor_pointer) {
+        if (button().activated) {
+          app_reveal(app, id);
+        }
+
+        div(px(3), py(px(6)), rounded(full), bg(rgba(0x00000099)),
+            hover(bg(rgba(0x000000e0)))) {
+          text("SPOILER", text_size(px(15)), line_height(px(18)),
+               font_weight(semibold), text_color(CIVUE_WHITE));
+        }
+      }
+
+      continue;
+    }
+
+    play = voice ? voice_message(app, id, video, &v, a)
+                 : audio_card(app, id, video, &v, a);
+  }
+
+  if (play && video) {
+    toggle_play(video, &v);
+  }
+  else if (play && a->url) {
+    player_of(app, id, message_id, a->url,
+              &(civue_video_options){.autoplay = true});
+  }
 }
 
 /* ========================================================================== */
@@ -601,7 +1004,7 @@ static const Message *message_of(App *app, Snowflake id) {
 }
 
 static void viewer_open(App *app, Snowflake message_id, const MediaItem *items,
-                        size_t count, size_t index, double resume_at) {
+                        size_t count, size_t index) {
   struct Media *m = media_of(app);
   const Message *msg = message_of(app, message_id);
   Channel *c = app_channel(app);
@@ -636,7 +1039,6 @@ static void viewer_open(App *app, Snowflake message_id, const MediaItem *items,
              store_author(app->session->store, msg).name);
   }
 
-  m->resume_at = resume_at;
   m->zoomed = false;
   m->opens++;
   app->popover = POPOVER_NONE;
@@ -645,7 +1047,8 @@ static void viewer_open(App *app, Snowflake message_id, const MediaItem *items,
 }
 
 bool media_viewing(App *app) {
-  return app->media != nullptr && app->media->count != 0;
+  return app->media != nullptr &&
+         (app->media->count != 0 || app->media->full_id != 0);
 }
 
 /* ========================================================================== */
@@ -711,7 +1114,7 @@ static void video_tile(App *app, civue_id id, Snowflake message_id,
     // among other media, a video opens the viewer as they do.
     if (button().activated) {
       if (count > 1) {
-        viewer_open(app, message_id, items, count, index, -1);
+        viewer_open(app, message_id, items, count, index);
       }
       else {
         player_of(app, id, message_id, item->url,
@@ -724,7 +1127,9 @@ static void video_tile(App *app, civue_id id, Snowflake message_id,
 
   p = player_of(app, id, message_id, item->url, nullptr);
   civue_video *video = p->video;
-  civue_video_info v = civue_video_frame(ui, video);
+  civue_video_info v = video_frame(ui, video);
+
+  video_seen(app, item, &v);
 
   if (v.texture == 0) {
     picture(app, poster, r, radius, false);
@@ -751,9 +1156,8 @@ static void video_tile(App *app, civue_id id, Snowflake message_id,
   }
 
   if (controls_shown(id, r, &v, CONTROLS_LINGER) &&
-      controls(app, id_in(id, "controls"), video, &v, true, radius)) {
-    civue_video_pause(video);
-    viewer_open(app, message_id, items, count, index, v.time);
+      controls(app, id_in(id, "controls"), video, &v, false, radius)) {
+    fullscreen_enter(app, id);
   }
 }
 
@@ -765,7 +1169,7 @@ static void gifv_tile(App *app, civue_id id, Snowflake message_id,
   Player *p = player_of(
     app, id, message_id, item->proxy_url ? item->proxy_url : item->url,
     &(civue_video_options){.autoplay = play, .loop = true, .muted = true});
-  civue_video_info v = p ? civue_video_frame(ui, p->video)
+  civue_video_info v = p ? video_frame(ui, p->video)
                          : (civue_video_info){.state = CIVUE_VIDEO_FAILED};
 
   if (p && v.playing != play) {
@@ -824,7 +1228,7 @@ void media_tile(App *app, civue_id id, Snowflake message_id,
         gifv_tile(app, id, message_id, item, r, radius);
 
         if (button().activated) {
-          viewer_open(app, message_id, items, count, index, -1);
+          viewer_open(app, message_id, items, count, index);
         }
 
         break;
@@ -833,14 +1237,14 @@ void media_tile(App *app, civue_id id, Snowflake message_id,
         char url[CDN_URL_MAX];
 
         picture_url(url, item, civue_rect_w(r), civue_rect_h(r), play);
-        picture(app, url, r, radius, play);
+        item_picture(app, item, url, r, radius, play, 0);
 
         if (item->animated && !play) {
           gif_badge(r);
         }
 
         if (button().activated) {
-          viewer_open(app, message_id, items, count, index, -1);
+          viewer_open(app, message_id, items, count, index);
         }
 
         break;
@@ -1095,12 +1499,18 @@ static void viewer_image(App *app, const MediaItem *item, civue_id id,
   struct Media *m = media_of(app);
   civue_response press = civue_interact(ui, id, r, CIVUE_SENSE_DRAG);
   civue_vec2 size = point(civue_rect_w(r), civue_rect_h(r));
-  // zoomed in, it is the proxy's file as it was sent.
-  const char *full = item->proxy_url ? item->proxy_url : item->url;
+  // zoomed in, it is the proxy's file as it was sent. one discord gave no
+  // size for is read whole, for the size it is.
+  const char *full =
+    item->proxy_url && !item->unsized ? item->proxy_url : item->url;
   bool shown = m->zoomed && full && picture(app, full, r, 0, play);
 
+  if (!shown && item->unsized) {
+    shown = item_picture(app, item, item->url, r, 0, play, 4096);
+  }
+
   // what the chat showed stands in while the larger one loads.
-  if (!shown && !picture(app, url, r, 0, play)) {
+  if (!shown && !item_picture(app, item, url, r, 0, play, 0)) {
     char small[CDN_URL_MAX];
 
     picture_url(small, item, fminf(size.x, 550), fminf(size.y, 350), false);
@@ -1154,14 +1564,9 @@ static void viewer_video(App *app, const MediaItem *item, civue_id id,
   }
 
   civue_video *video = p->video;
+  civue_video_info v = video_frame(ui, video);
 
-  if (m->resume_at > 0) {
-    civue_video_seek(video, m->resume_at);
-  }
-
-  m->resume_at = -1;
-
-  civue_video_info v = civue_video_frame(ui, video);
+  video_seen(app, item, &v);
 
   if (v.texture == 0) {
     picture(app, poster, r, 0, false);
@@ -1179,8 +1584,9 @@ static void viewer_video(App *app, const MediaItem *item, civue_id id,
     toggle_play(video, &v);
   }
 
-  if (controls_shown(id, r, &v, CONTROLS_LINGER_VIEWER)) {
-    controls(app, id_in(id, "controls"), video, &v, false, 0);
+  if (controls_shown(id, r, &v, CONTROLS_LINGER_VIEWER) &&
+      controls(app, id_in(id, "controls"), video, &v, false, 0)) {
+    fullscreen_enter(app, id);
   }
 }
 
@@ -1326,15 +1732,80 @@ static void viewer_thumbs(App *app, size_t *to) {
   }
 }
 
+// the player over the whole screen, black around it, its controls along the
+// bottom while the pointer moves.
+static void fullscreen(App *app) {
+  civue_ui *ui = civue_ui_current();
+  struct Media *m = media_of(app);
+  Player *p = player_find(app, m->full_id);
+
+  m->seen_full |= m->made_full && ui->window_fullscreen;
+
+  // its player went, or the user gave the screen back through the system.
+  if (p == nullptr || (m->seen_full && !ui->window_fullscreen)) {
+    fullscreen_leave(app);
+    return;
+  }
+
+  p->used_at = ui->now;
+
+  civue_video *video = p->video;
+  civue_video_info v = video_frame(ui, video);
+  civue_vec2 size =
+    fit(v.width, v.height, point(ui->size.x, ui->size.y), true);
+  civue_rect at = xywh((ui->size.x - size.x) / 2, (ui->size.y - size.y) / 2,
+                       size.x, size.y);
+  bool leave = false;
+
+  app->covers_buttons = true;
+
+  overlay() {
+    div(key(id("fullscreen")), left(0), top(0), w(px(ui->size.x)),
+        h(px(ui->size.y)), bg(CIVUE_BLACK)) {
+      civue_rect all = here();
+
+      if (v.texture != 0) {
+        frame_of(&v, at, 0);
+      }
+
+      if (button().activated || civue_key_pressed(ui, CIVUE_KEY_SPACE)) {
+        toggle_play(video, &v);
+      }
+
+      if (controls_shown(m->full_id, all, &v, CONTROLS_LINGER_VIEWER)) {
+        leave = controls(app, id_in(id("fullscreen"), "controls"), video, &v,
+                         true, 0);
+      }
+    }
+  }
+
+  if (leave || civue_key_pressed(ui, CIVUE_KEY_ESCAPE)) {
+    fullscreen_leave(app);
+  }
+}
+
 void media_viewer(App *app) {
   civue_ui *ui = civue_ui_current();
   struct Media *m = media_of(app);
+
+  if (m->full_id != 0) {
+    fullscreen(app);
+    return;
+  }
 
   if (m->count == 0) {
     return;
   }
 
-  const MediaItem *item = &m->held[m->index].item;
+  MediaItem *item = &m->held[m->index].item;
+
+  if (item->unsized) {
+    MediaSeen seen = media_seen(app, item->url);
+
+    item->width = seen.width ? seen.width : item->width;
+    item->height = seen.width ? seen.height : item->height;
+  }
+
   civue_id opening = id_at(id("viewer-opening"), m->opens);
   float shade = civue_animate_from(ui, id_in(opening, "shade"), 0, 1, .2f);
   float grow =
@@ -1415,7 +1886,6 @@ void media_viewer(App *app) {
                : back         ? (m->index + m->count - 1) % m->count
                               : (m->index + 1) % m->count;
     m->zoomed = false;
-    m->resume_at = -1;
   }
 
   if (close) {

@@ -1262,6 +1262,7 @@ static void free_attachments(Message *m) {
     free(a->content_type);
     free(a->url);
     free(a->proxy_url);
+    free(a->waveform);
   }
 
   free(m->attachments);
@@ -1437,6 +1438,13 @@ static void fill_attachments(Message *m, const cima_json *attachments) {
     a->animated = (flags & ATTACHMENT_FLAG_ANIMATED) != 0;
     a->thumbnail = (flags & ATTACHMENT_FLAG_THUMBNAIL) != 0;
     a->duration = json_get_coerce(item, "duration_secs", 0.0);
+
+    const char *waveform = json_get_or(item, "waveform", nullptr);
+
+    if (waveform) {
+      a->waveform = base64_decode(waveform, &a->nwaveform);
+      a->nwaveform = a->waveform ? a->nwaveform : 0;
+    }
   }
 }
 

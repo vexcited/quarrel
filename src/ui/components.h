@@ -252,6 +252,8 @@ void message_components(App *app, const Message *m, Snowflake guild_id,
 // the options of the menu pressed in a message of the channel, while the
 // app shows POPOVER_COMPONENT_SELECT.
 void component_select(App *app, Channel *channel);
+// "12 bytes", "1.50 KB" or "3.20 MB".
+void format_bytes(uint64_t size, char *out, size_t cap);
 // a file as a card: its name, which opens it, and its size.
 void file_card(App *app, civue_id id, const Attachment *a);
 // puts the message's text in the composer to be edited.

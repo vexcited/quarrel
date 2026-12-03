@@ -48,7 +48,7 @@ static void embed_picture(App *app, civue_id id, Snowflake message_id,
   media_tile(app, id, message_id, &item, 1, 0, size, 4);
 }
 
-static void format_bytes(uint64_t size, char *out, size_t cap) {
+void format_bytes(uint64_t size, char *out, size_t cap) {
   if (size < 1024) {
     snprintf(out, cap, "%llu bytes", (unsigned long long)size);
   }
@@ -84,48 +84,107 @@ void file_card(App *app, civue_id id, const Attachment *a) {
   }
 }
 
-// what of an attachment shows as a picture or plays as a video. discord
-// tells them apart by the name's extension, its content type only when it
-// has none it knows.
-static bool attachment_media(const Attachment *a, MediaItem *out) {
-  static const char *pictures[] = {"jpg",  "jpeg", "png", "webp",
-                                   "gif",  "avif", "heic", "heif"};
-  static const char *videos[] = {"mp4", "webm", "mov", "m4v"};
+typedef enum : uint8_t {
+  KIND_FILE,
+  KIND_IMAGE,
+  KIND_VIDEO,
+  KIND_AUDIO,
+} AttachmentKind;
+
+static bool extension_in(const char *dot, const char *const *list, size_t n) {
+  for (size_t i = 0; dot && i < n; i++) {
+    if (!strcasecmp(dot + 1, list[i])) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// what an attachment is, by the name's extension, its content type only
+// when it has none known. more than discord's client shows: the system's
+// player and decoders read the rest, and say when they cannot.
+static AttachmentKind attachment_kind(const Attachment *a) {
+  static const char *const pictures[] = {
+    "jpg", "jpeg", "jfif", "pjpeg", "pjp", "png", "apng", "webp", "gif",
+    "avif", "heic", "heif", "jxl", "bmp", "tif", "tiff", "ico", "tga", "qoi",
+  };
+  static const char *const videos[] = {
+    "mp4", "webm", "mov", "m4v", "mkv", "avi", "ogv", "mpg", "mpeg", "m2v",
+    "mts", "m2ts", "3gp", "3g2", "flv", "wmv", "asf", "f4v", "vob",
+  };
+  static const char *const sounds[] = {
+    "mp3", "ogg", "oga", "opus", "wav", "flac", "m4a", "aac", "wma", "aif",
+    "aiff", "aifc", "mka", "weba", "amr", "ac3", "eac3", "alac", "caf", "mp2",
+  };
   const char *dot = a->filename ? strrchr(a->filename, '.') : nullptr;
-  bool image = false, video = false;
 
-  for (size_t i = 0; dot && i < countof(pictures); i++) {
-    image |= !strcasecmp(dot + 1, pictures[i]);
+  // a voice message is an ogg with its loudness along it.
+  if (a->nwaveform) {
+    return KIND_AUDIO;
   }
 
-  for (size_t i = 0; dot && i < countof(videos); i++) {
-    video |= !strcasecmp(dot + 1, videos[i]);
+  // typescript as often as a video stream, which discord sized if it was.
+  if (dot && !strcasecmp(dot + 1, "ts")) {
+    return a->width && a->height ? KIND_VIDEO : KIND_FILE;
   }
 
-  if (!image && !video) {
-    image = starts_with(a->content_type, "image/");
-    video = starts_with(a->content_type, "video/");
+  if (extension_in(dot, pictures, countof(pictures))) {
+    return KIND_IMAGE;
   }
 
-  // a video plays from the file, its picture from the media proxy.
-  if (!a->width || !a->height || !(image || (video && a->proxy_url))) {
+  if (extension_in(dot, videos, countof(videos))) {
+    return KIND_VIDEO;
+  }
+
+  if (extension_in(dot, sounds, countof(sounds))) {
+    return KIND_AUDIO;
+  }
+
+  return starts_with(a->content_type, "image/") &&
+             !starts_with(a->content_type, "image/svg")
+           ? KIND_IMAGE
+         : starts_with(a->content_type, "video/") ? KIND_VIDEO
+         : starts_with(a->content_type, "audio/") ? KIND_AUDIO
+                                                  : KIND_FILE;
+}
+
+// what of an attachment shows as a picture or plays as a video. one discord
+// gave no size for shows at the size it turns out to be, and as a file when
+// it turned out to be no picture.
+static bool attachment_media(App *app, const Attachment *a, MediaItem *out) {
+  AttachmentKind kind = attachment_kind(a);
+  bool image = kind == KIND_IMAGE, video = kind == KIND_VIDEO;
+  bool unsized = !a->width || !a->height;
+  MediaSeen seen = unsized ? media_seen(app, a->url) : (MediaSeen){};
+
+  if (!(image || video) || !a->url || seen.failed) {
     return false;
   }
 
+  const char *dot = a->filename ? strrchr(a->filename, '.') : nullptr;
   bool gif = (dot && !strcasecmp(dot + 1, "gif")) ||
              starts_with(a->content_type, "image/gif");
+  // a video is taken to be as wide as most are until it plays.
+  uint32_t width = !unsized ? a->width : seen.width ? seen.width
+                                       : video      ? 1280
+                                                    : 0;
+  uint32_t height = !unsized ? a->height : seen.width ? seen.height
+                                         : video      ? 720
+                                                      : 0;
 
   *out = (MediaItem){
     .kind = video ? MEDIA_VIDEO : MEDIA_IMAGE,
     .url = a->url,
     .proxy_url = a->proxy_url,
     .poster = a->proxy_url,
-    .width = a->width,
-    .height = a->height,
+    .width = width,
+    .height = height,
     .filename = a->filename,
     .animated = image && (gif || a->animated),
     .spoiler = a->spoiler,
     .duration = a->duration,
+    .unsized = unsized,
   };
 
   return true;
@@ -147,7 +206,7 @@ static void attachments(App *app, const Message *m) {
   for (size_t i = 0; i < m->nattachments && n < countof(items); i++) {
     if (!m->attachments[i].thumbnail &&
         !sticker_file(app, &m->attachments[i]) &&
-        attachment_media(&m->attachments[i], &items[n])) {
+        attachment_media(app, &m->attachments[i], &items[n])) {
       ids[n++] = id_at(message_key(m), 0x100 + i);
     }
   }
@@ -166,13 +225,29 @@ static void attachments(App *app, const Message *m) {
       continue;
     }
 
-    if (attachment_media(a, &item) && shown < countof(items)) {
+    if (attachment_media(app, a, &item) && shown < countof(items)) {
       shown++;
       continue;
     }
 
+    civue_id id = id_at(message_key(m), 0x100 + i);
+
     div(mt(1)) {
-      file_card(app, id_at(message_key(m), 0x100 + i), a);
+      if (attachment_kind(a) == KIND_AUDIO && a->url) {
+        media_audio(app, id, m->id ? m->id : m->nonce,
+                    &(MediaAudio){
+                      .url = a->url,
+                      .filename = a->filename,
+                      .size = a->size,
+                      .duration = a->duration,
+                      .waveform = a->waveform,
+                      .nwaveform = a->nwaveform,
+                      .spoiler = a->spoiler,
+                    });
+      }
+      else {
+        file_card(app, id, a);
+      }
     }
   }
 }

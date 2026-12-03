@@ -753,6 +753,9 @@ typedef struct {
   bool thumbnail;
   // how long a video or a voice message lasts in seconds, 0 when unknown.
   double duration;
+  // how loud a voice message is along its length, each 0 to 255.
+  uint8_t *waveform;
+  size_t nwaveform;
 } Attachment;
 
 typedef struct {

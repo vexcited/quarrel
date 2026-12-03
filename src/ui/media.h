@@ -4,8 +4,8 @@
 #include "app.h"
 
 /* ========================================================================== */
-/* the pictures, gifs and videos of messages, played where they are and      */
-/* opened over the window. the players live while a frame draws them.         */
+/* the pictures, gifs, videos and sounds of messages, played where they are  */
+/* and opened over the window. the players live while a frame draws them.     */
 /* ========================================================================== */
 
 typedef enum : uint8_t {
@@ -29,7 +29,37 @@ typedef struct {
   bool spoiler;
   // seconds an attachment's video lasts, 0 when unknown.
   double duration;
+  // discord gave no size: `width` and `height` are a guess or what was seen
+  // of it, and a picture comes from the file rather than the media proxy.
+  bool unsized;
 } MediaItem;
+
+// what was seen of a media discord gave no size for, by its `url`: its size
+// once shown, 0 before, and whether it turned out to be no picture.
+typedef struct {
+  uint32_t width, height;
+  bool failed;
+} MediaSeen;
+
+[[nodiscard]] MediaSeen media_seen(App *app, const char *url);
+
+// a sound file of a message.
+typedef struct {
+  const char *url, *filename;
+  uint64_t size;
+  // seconds, 0 when unknown.
+  double duration;
+  // a voice message's loudness along its length, each 0 to 255. it shows as
+  // one when there is.
+  const uint8_t *waveform;
+  size_t nwaveform;
+  bool spoiler;
+} MediaAudio;
+
+// a sound file played where it is, inside the open node: its name and its
+// controls, or the waveform of a voice message.
+void media_audio(App *app, civue_id id, Snowflake message_id,
+                 const MediaAudio *audio);
 
 // a picture, a gif or a video of a message, `size` points, inside the open
 // node, `id` telling it from the others. `items` are every media of the
