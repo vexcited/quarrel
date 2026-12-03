@@ -138,6 +138,10 @@ static void on_ready_supplemental(Store *s, const cima_json *d) {
     CIMA_EACH(state, json_items(json_get(guild, "voice_states"))) {
       store_put_voice_state(s, state, id);
     }
+
+    CIMA_EACH(instance, json_items(json_get(guild, "activity_instances"))) {
+      store_put_activity(s, instance);
+    }
   }
 
   CIMA_EACH(channel, json_items(json_get(d, "lazy_private_channels"))) {
@@ -327,6 +331,13 @@ void events_dispatch(Store *s, const char *type, const cima_json *d) {
   }
   else if (IS("GUILD_CREATE")) {
     store_put_guild(s, d);
+
+    CIMA_EACH(instance, json_items(json_get(d, "activity_instances"))) {
+      store_put_activity(s, instance);
+    }
+  }
+  else if (IS("EMBEDDED_ACTIVITY_UPDATE_V2")) {
+    store_put_activity(s, d);
   }
   else if (IS("GUILD_UPDATE")) {
     store_update_guild(s, d);

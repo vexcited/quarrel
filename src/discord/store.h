@@ -102,6 +102,18 @@ typedef struct {
   Snowflake ringer_id;
 } PrivateCall;
 
+// an activity running in a channel, from its launch until its last
+// participant left.
+typedef struct {
+  // its composite id, "i-<instance>-<location>", the one LaunchedActivity
+  // names.
+  char *id;
+  Snowflake application_id, channel_id;
+  // who is in it, in the order discord listed them.
+  Snowflake *users;
+  size_t nusers;
+} ActivityInstance;
+
 typedef struct {
   Snowflake id;
   char *username;
@@ -882,6 +894,18 @@ struct Component {
   bool has_color;
 };
 
+// the activity a message launched, with the application that runs it as
+// discord sends them along.
+typedef struct {
+  // the composite id of the instance, as ActivityInstance's.
+  char *instance_id;
+  Snowflake application_id;
+  // never null.
+  char *name;
+  // hashes, null for none.
+  char *icon, *cover;
+} LaunchedActivity;
+
 struct Message {
   Snowflake id, channel_id;
   // look the author up with store_user, or use store_author.
@@ -929,6 +953,8 @@ struct Message {
   // the command this message answers, null for none, and who ran it.
   char *interaction_name;
   Snowflake interaction_user_id;
+  // the activity the message launched, null for none.
+  LaunchedActivity *launched;
 
   // pending and failed messages: the nonce they were sent with, and why
   // sending failed.
@@ -1023,6 +1049,9 @@ struct Store {
   // the calls of the private channels, in no order.
   PrivateCall *calls;
   size_t ncalls;
+  // the activities running in the channels discord told of, in no order.
+  ActivityInstance *activities;
+  size_t nactivities;
 
   // the messages the user bookmarked, by id, as discord last listed them.
   // `bookmarks_known` once it did since READY.
@@ -1100,6 +1129,9 @@ const GuildSticker *store_sticker(const Store *s, Snowflake id,
 // null when the private channel has no call the store heard of.
 [[gnu::pure]] const PrivateCall *store_call(const Store *s,
                                             Snowflake channel_id);
+// null when the store heard of no such activity running.
+[[gnu::pure]] const ActivityInstance *store_activity(const Store *s,
+                                                     const char *id);
 // how many are in the voice channel or in the private channel's call.
 [[gnu::pure]] size_t store_voice_count(const Store *s, Snowflake channel_id);
 
@@ -1388,6 +1420,9 @@ void store_remove_voice_state(Store *s, Snowflake user_id, Snowflake guild_id);
 void store_put_call(Store *s, const cima_json *call);
 // the call ended, and whoever was in it is not anymore.
 void store_remove_call(Store *s, Snowflake channel_id);
+// an embedded activity instance as discord sends it, dropped once nobody is
+// in it.
+void store_put_activity(Store *s, const cima_json *instance);
 // the account is not rung in the channel anymore, before discord says so.
 void store_stop_ringing(Store *s, Snowflake channel_id);
 // the `user_affinities` of the affinities route, replacing the ones known.

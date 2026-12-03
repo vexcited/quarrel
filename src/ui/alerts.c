@@ -226,6 +226,10 @@ static void wordless(Line *l, const Message *m) {
     put(l, m->attachments[0].filename != nullptr ? m->attachments[0].filename
                                                  : "Sent a file");
   }
+  else if (m->launched != nullptr) {
+    put(l, "Started ");
+    put(l, m->launched->name);
+  }
 }
 
 static void describe(Store *store, const Channel *c, const Message *m,

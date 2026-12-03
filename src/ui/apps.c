@@ -150,6 +150,12 @@ static void open_app(ExploreApps *st, Snowflake id) {
   civue_set_scroll_y(civue_ui_current(), id("apps-app-scroll"), 0);
 }
 
+void apps_ui_open(App *app, Snowflake id) {
+  explore_open(app);
+  app->explore_mode = EXPLORE_APPS;
+  open_app(state_of(app), id);
+}
+
 static void close_app(ExploreApps *st) {
   if (st->ntrail) {
     st->ntrail--;

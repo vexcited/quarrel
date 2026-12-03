@@ -1062,6 +1062,92 @@ void store_remove_call(Store *s, Snowflake channel_id) {
   }
 }
 
+const ActivityInstance *store_activity(const Store *s, const char *id) {
+  for (size_t i = 0; id != nullptr && i < s->nactivities; i++) {
+    if (strcmp(s->activities[i].id, id) == 0) {
+      return &s->activities[i];
+    }
+  }
+
+  return nullptr;
+}
+
+// the composite id of an instance. discord names it `instance_id` in some
+// payloads and `composite_instance_id` in others, else it is made from the
+// instance and its location.
+static char *activity_id_of(const cima_json *json) {
+  const char *composite = json_get_or(json, "composite_instance_id", nullptr);
+  const char *instance = json_get_or(json, "instance_id", nullptr);
+  const char *location = json_get_or(json_get(json, "location"), "id", nullptr);
+
+  if (composite != nullptr || instance == nullptr) {
+    return str_dup(composite);
+  }
+
+  if (strncmp(instance, "i-", 2) == 0 || location == nullptr) {
+    return str_dup(instance);
+  }
+
+  size_t len = strlen(instance) + strlen(location) + 4;
+  char *id = xcalloc(len, 1);
+
+  snprintf(id, len, "i-%s-%s", instance, location);
+  return id;
+}
+
+void store_put_activity(Store *s, const cima_json *json) {
+  char *id = activity_id_of(json);
+
+  if (id == nullptr) {
+    return;
+  }
+
+  ActivityInstance *a = (ActivityInstance *)store_activity(s, id);
+  const cima_json *participants = json_get(json, "participants");
+  size_t nusers = 0;
+  Snowflake *users = participants != nullptr
+                       ? id_array(participants, "user_id", &nusers)
+                       : id_array(json_get(json, "users"), nullptr, &nusers);
+
+  if (nusers == 0) {
+    free(users);
+    free(id);
+
+    if (a != nullptr) {
+      free(a->id);
+      free(a->users);
+      *a = s->activities[--s->nactivities];
+      s->version++;
+    }
+
+    return;
+  }
+
+  if (a == nullptr) {
+    s->activities =
+      resized(s->activities, s->nactivities + 1, sizeof *s->activities);
+    a = &s->activities[s->nactivities++];
+    *a = (ActivityInstance){.id = id};
+  }
+  else {
+    free(id);
+    free(a->users);
+  }
+
+  const cima_json *location = json_get(json, "location");
+
+  a->application_id = snowflake_of(json_get(json, "application_id"));
+  a->channel_id = snowflake_of(json_get(location, "channel_id"));
+  a->users = users;
+  a->nusers = nusers;
+
+  if (a->channel_id == 0) {
+    a->channel_id = snowflake_of(json_get(json, "channel_id"));
+  }
+
+  s->version++;
+}
+
 void store_stop_ringing(Store *s, Snowflake channel_id) {
   for (size_t i = 0; i < s->ncalls; i++) {
     PrivateCall *call = &s->calls[i];
@@ -1281,6 +1367,16 @@ static void free_components(Message *m) {
   m->ncomponents = 0;
 }
 
+static void free_launched(LaunchedActivity *l) {
+  if (l != nullptr) {
+    free(l->instance_id);
+    free(l->name);
+    free(l->icon);
+    free(l->cover);
+    free(l);
+  }
+}
+
 static void free_message(Message *m) {
   if (m == nullptr) {
     return;
@@ -1296,6 +1392,7 @@ static void free_message(Message *m) {
   free(m->mentions);
   free(m->mention_roles);
   free(m->interaction_name);
+  free_launched(m->launched);
   free(m->error);
   free(m);
 }
@@ -1804,6 +1901,32 @@ static void fill_message(Store *s, Message *m, const cima_json *json, Guild *g,
     if (json_type(user) == CIMA_JSON_OBJECT) {
       store_put_user(s, user);
       m->interaction_user_id = snowflake_of(json_get(user, "id"));
+    }
+  }
+
+  const cima_json *instance = json_get(json, "activity_instance");
+
+  if (instance != nullptr) {
+    const cima_json *application = json_get(json, "application");
+    const char *instance_id = json_get_or(instance, "id", nullptr);
+
+    free_launched(m->launched);
+    m->launched = nullptr;
+
+    if (instance_id != nullptr) {
+      LaunchedActivity *l = xcalloc(1, sizeof *l);
+
+      l->instance_id = str_dup(instance_id);
+      l->application_id = snowflake_of(json_get(application, "id"));
+      l->name = str_dup(json_get_or(application, "name", "Activity"));
+      put_str(&l->icon, application, "icon");
+      put_str(&l->cover, application, "cover_image");
+
+      if (l->application_id == 0) {
+        l->application_id = m->author_id;
+      }
+
+      m->launched = l;
     }
   }
 
@@ -5340,6 +5463,13 @@ void store_reset(Store *s) {
   }
 
   free(s->calls);
+
+  for (size_t i = 0; i < s->nactivities; i++) {
+    free(s->activities[i].id);
+    free(s->activities[i].users);
+  }
+
+  free(s->activities);
   free(s->relationships);
   free(s->voice_states);
   free(s->affinities);

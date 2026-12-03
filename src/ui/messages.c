@@ -12,6 +12,8 @@
 #include "discord/expressions.h"
 #include "discord/fakestickers.h"
 #include "discord/markdown.h"
+#include "explore.h"
+#include "forms.h"
 #include "media.h"
 #include "widgets.h"
 
@@ -1290,6 +1292,75 @@ static void forwarded(App *app, const Channel *c, const Message *m,
   key_scope = kept;
 }
 
+// the card of an activity a command launched: its cover, its name, and who
+// is in it while it runs. quarrel runs no activity, so the card leads to the
+// application's page.
+static void launched(App *app, const Channel *c, const Message *m,
+                     float width) {
+  const Look *k = &app->look;
+  const LaunchedActivity *l = m->launched;
+  const ActivityInstance *live =
+    store_activity(app->session->store, l->instance_id);
+  civue_id id = id_at(message_key(m), 0x505);
+  float wide = fminf(width - GUTTER - 48, 432);
+  char url[CDN_URL_MAX], count[48];
+
+  if (live) {
+    snprintf(count, sizeof count, "%zu in the activity", live->nusers);
+  }
+
+  div(flex, flex_col, mt(1), w(px(wide)), max_w(full), rounded(lg), border(1),
+      border_color(k->border), bg(k->surface_high), overflow_hidden) {
+    div(relative, w(full), h(px(floorf(wide * 9 / 16))), bg(k->surface)) {
+      cdn_application_icon(url, l->application_id, l->cover, 1024);
+
+      if (!*url || !image_cover(app, url, 0)) {
+        div(flex, items_center, justify_center, size(full)) {
+          glyph(CIVUE_ICON(mingcute, game_2_fill), 48, k->faint);
+        }
+      }
+    }
+
+    div(flex, items_center, gap(3), p(3), min_w(0)) {
+      div(size(10), flex_shrink_0, rounded(lg), overflow_hidden,
+          bg(k->surface)) {
+        cdn_application_icon(url, l->application_id, l->icon, 80);
+
+        if (*url) {
+          image_fill(app, url, 0);
+        }
+      }
+
+      div(flex, flex_col, flex_1, min_w(0)) {
+        text(l->name, truncate, font_weight(semibold), text_color(k->strong));
+
+        div(flex, items_center, gap(1), min_w(0), text_size(px(14)),
+            line_height(px(18))) {
+          if (live) {
+            div(flex, gap(px(2)), flex_shrink_0, mr(1)) {
+              for (size_t i = 0; i < live->nusers && i < 4; i++) {
+                avatar(app, store_user(app->session->store, live->users[i]),
+                       c->guild_id, 16, false, k->surface_high);
+              }
+            }
+
+            text(count, truncate, min_w(0), text_color(k->positive_text));
+          }
+          else {
+            text("Activity ended", truncate, min_w(0), text_color(k->subtle));
+          }
+        }
+      }
+
+      div(flex_shrink_0) {
+        if (form_button_small(app, id, "View App", BUTTON_OUTLINE, false)) {
+          apps_ui_open(app, l->application_id);
+        }
+      }
+    }
+  }
+}
+
 // what a message says, in a node GUTTER points in on the left: the line of
 // what it answers, its author when `head`, then its text in `ink` and what
 // it carries. the avatar is drawn over `ring`.
@@ -1351,6 +1422,11 @@ static void message_body(App *app, const Channel *c, const Message *m,
   attachments(app, m);
   embeds(app, m, c->guild_id);
   stickers(app, m);
+
+  if (m->launched) {
+    launched(app, c, m, width);
+  }
+
   message_components(app, m, c->guild_id, id_at(id, 0x7000),
                      width - GUTTER - 48);
 

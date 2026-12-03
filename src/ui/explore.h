@@ -65,5 +65,7 @@ void explore_open_guild(App *app, Snowflake id, PreviewFrom from);
 // the applications, header and all, and what they keep.
 void apps_page(App *app);
 void apps_ui_free(App *app);
+// the page of an application in the directory, from anywhere.
+void apps_ui_open(App *app, Snowflake id);
 
 #endif
