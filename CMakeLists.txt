@@ -108,6 +108,7 @@ endif()
 
 set(QUARREL_CORE_SOURCES
   src/http.c
+  src/videos.c
   src/images.c
   src/lottie.c
   src/sounds.c

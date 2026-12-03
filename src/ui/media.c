@@ -10,6 +10,7 @@
 
 #include "discord/cdn.h"
 #include "http.h"
+#include "videos.h"
 #include "widgets.h"
 
 /* ========================================================================== */
@@ -97,7 +98,9 @@ static Player *player_of(App *app, civue_id id, Snowflake message_id,
   Player *p = player_find(app, id);
 
   if (p == nullptr) {
-    civue_video *video = civue_video_new(url, o);
+    civue_video_options with = *o;
+    with.source = videos_source();
+    civue_video *video = civue_video_new(url, &with);
 
     if (video == nullptr) {
       return nullptr;

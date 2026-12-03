@@ -8,6 +8,7 @@
 #include <civue/dsl.h>
 
 #include "platform/platform.h"
+#include "videos.h"
 #include "widgets.h"
 
 // the client's metrics: its picker, the gutter of its grids, the width a
@@ -79,7 +80,10 @@ static civue_video *player_of(App *app, const char *url) {
   }
 
   civue_video *video = civue_video_new(
-    url, &(civue_video_options){.autoplay = true, .loop = true, .muted = true});
+    url, &(civue_video_options){.autoplay = true,
+                                .loop = true,
+                                .muted = true,
+                                .source = videos_source()});
 
   if (video == nullptr) {
     return nullptr;
