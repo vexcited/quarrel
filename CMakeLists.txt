@@ -84,7 +84,7 @@ endif()
 
 include(FetchContent)
 foreach(dep cilo:ciko/cilo civue:ciko/civue cinc:ciko/cinc cima:ciko/cima
-    ciphon:ciko/cilent ciren:ciko/ciren hcaptcha-civue:hcaptcha/civue)
+    cilent:ciko/cilent ciren:ciko/ciren hcaptcha-civue:hcaptcha/civue)
   string(REPLACE ":" ";" dep ${dep})
   list(GET dep 0 name)
   list(GET dep 1 repo)
@@ -100,9 +100,9 @@ foreach(dep cilo:ciko/cilo civue:ciko/civue cinc:ciko/cinc cima:ciko/cima
 endforeach()
 
 set(CIVUE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(CIPHON_BINDINGS OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(cilo civue cinc cima ciphon ciren)
-if(NOT TARGET ciphon::curl)
+set(CILENT_BINDINGS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(cilo civue cinc cima cilent ciren)
+if(NOT TARGET cilent::curl)
   message(FATAL_ERROR "Quarrel needs libcurl ")
 endif()
 
@@ -253,7 +253,7 @@ endif()
 target_include_directories(quarrel_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(quarrel_core PUBLIC
-  civue::civue cilo::cilo cima::cima cinc::cinc ciphon::curl ciren::ciren)
+  civue::civue cilo::cilo cima::cima cinc::cinc cilent::curl ciren::ciren)
 target_compile_options(quarrel_core PRIVATE ${QUARREL_C2Y} -Wall -Wextra)
 
 FetchContent_Declare(twemoji

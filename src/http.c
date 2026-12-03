@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <ciphon/curl.h>
+#include <cilent/curl.h>
 #include <cinc/cinc.h>
 
 #include "platform/platform.h"
@@ -34,22 +34,22 @@ typedef struct Job {
   // set on the main thread, read by the transfer.
   atomic_bool cancelled;
 
-  ciphon_method method;
+  cilent_method method;
   char *url;
-  ciphon_header *headers;
+  cilent_header *headers;
   size_t nheaders;
   uint8_t *body;
   size_t body_len;
   char *body_file;
   // how much of `body_file` was read for sending, from the transfer.
   atomic_uint_fast64_t sent;
-  ciphon_source file;
+  cilent_source file;
   uint32_t timeout_ms;
   uint64_t max_len;
 
   // the answer, filled on the pool thread.
-  ciphon_response response;
-  ciphon_error error;
+  cilent_response response;
+  cilent_error error;
   char *message;
   char *received;
   size_t received_len, received_cap;
@@ -65,7 +65,7 @@ static struct {
   cinc_sem free_clients;
 
   pthread_mutex_t lock;
-  ciphon_client clients[HTTP_CLIENTS];
+  cilent_client clients[HTTP_CLIENTS];
   bool busy[HTTP_CLIENTS];
 
   // the requests whose callbacks may still run, main thread only.
@@ -87,7 +87,7 @@ static void job_free(Job *job) {
     free((char *)job->headers[i].value);
   }
 
-  ciphon_response_dispose(&job->response);
+  cilent_response_dispose(&job->response);
   free(job->headers);
   free(job->url);
   free(job->body);
@@ -189,7 +189,7 @@ static char *cookie_header(void) {
 /* the transfer, on a thread of the blocking pool.                            */
 /* ========================================================================== */
 
-static bool on_body(void *userdata, const ciphon_response *,
+static bool on_body(void *userdata, const cilent_response *,
                     const uint8_t *data, size_t len) {
   Job *job = userdata;
 
@@ -234,8 +234,8 @@ static bool read_file(void *userdata, uint64_t offset, uint8_t *data,
 }
 
 // sends the job's file. the answer is taken whole, it is a short one.
-static ciphon_error upload(Job *job, const ciphon_client *client,
-                           const ciphon_request *request) {
+static cilent_error upload(Job *job, const cilent_client *client,
+                           const cilent_request *request) {
   int fd = open(job->body_file, O_RDONLY | O_CLOEXEC);
   struct stat st;
 
@@ -245,22 +245,22 @@ static ciphon_error upload(Job *job, const ciphon_client *client,
     }
 
     job->message = strdup("the file could not be read");
-    return CIPHON_ERROR_INVALID_REQUEST;
+    return CILENT_ERROR_INVALID_REQUEST;
   }
 
-  job->file = ciphon_source_fd(fd, (uint64_t)st.st_size);
+  job->file = cilent_source_fd(fd, (uint64_t)st.st_size);
 
-  ciphon_source source = {
+  cilent_source source = {
     .userdata = job,
     .len = (uint64_t)st.st_size,
     .read = read_file,
   };
-  ciphon_error error = ciphon_upload(client, request, source, &job->response,
+  cilent_error error = cilent_upload(client, request, source, &job->response,
                                      &job->message);
 
   close(fd);
 
-  if (error == CIPHON_OK && job->response.body_len != 0) {
+  if (error == CILENT_OK && job->response.body_len != 0) {
     job->received = (char *)job->response.body;
     job->received_len = job->received_cap = job->response.body_len;
     job->response.body = nullptr;
@@ -270,7 +270,7 @@ static ciphon_error upload(Job *job, const ciphon_client *client,
     char *grown = realloc(job->received, job->received_len + 1);
 
     if (grown == nullptr) {
-      return CIPHON_ERROR_CANCELLED;
+      return CILENT_ERROR_CANCELLED;
     }
 
     job->received = grown;
@@ -294,13 +294,13 @@ static void perform(void *arg) {
   http.busy[slot] = true;
 
   if (http.clients[slot].send == nullptr) {
-    http.clients[slot] = ciphon_curl();
+    http.clients[slot] = cilent_curl();
   }
 
-  ciphon_client *client = &http.clients[slot];
+  cilent_client *client = &http.clients[slot];
   pthread_mutex_unlock(&http.lock);
 
-  ciphon_request request = {
+  cilent_request request = {
     .method = job->method,
     .url = job->url,
     .headers = job->headers,
@@ -311,18 +311,18 @@ static void perform(void *arg) {
     .timeout_ms = job->timeout_ms,
     .connect_timeout_ms = 15000,
     .max_response_len = job->max_len,
-    .protocols = CIPHON_PROTOCOL_HTTPS | CIPHON_PROTOCOL_HTTP,
+    .protocols = CILENT_PROTOCOL_HTTPS | CILENT_PROTOCOL_HTTP,
   };
 
   if (atomic_load(&job->cancelled)) {
-    job->error = CIPHON_ERROR_CANCELLED;
+    job->error = CILENT_ERROR_CANCELLED;
   }
   else if (job->body_file != nullptr) {
     job->error = upload(job, client, &request);
   }
   else {
-    job->error = ciphon_stream(client, &request,
-                               (ciphon_sink){.userdata = job, .write = on_body},
+    job->error = cilent_stream(client, &request,
+                               (cilent_sink){.userdata = job, .write = on_body},
                                &job->response, &job->message);
   }
 
@@ -357,12 +357,12 @@ static void deliver(void *arg) {
 
   HttpResponse res = {};
 
-  if (job->error != CIPHON_OK) {
+  if (job->error != CILENT_OK) {
     res.error = job->message != nullptr ? job->message : "the request failed";
   }
   else {
-    // ciphon's headers and ours are the same pair of strings.
-    static_assert(sizeof(HttpHeader) == sizeof(ciphon_header));
+    // cilent's headers and ours are the same pair of strings.
+    static_assert(sizeof(HttpHeader) == sizeof(cilent_header));
 
     res.status = job->response.status;
     res.headers = (const HttpHeader *)job->response.headers;
@@ -387,14 +387,14 @@ static void deliver(void *arg) {
 
 static void run_job(Job *job) {
   if (cinc_sem_acquire(&http.free_clients) == CINC_OK) {
-    if (cinc_blocking(perform, job) != CINC_OK && job->error == CIPHON_OK) {
-      job->error = CIPHON_ERROR_CANCELLED;
+    if (cinc_blocking(perform, job) != CINC_OK && job->error == CILENT_OK) {
+      job->error = CILENT_ERROR_CANCELLED;
     }
 
     cinc_sem_release(&http.free_clients);
   }
   else {
-    job->error = CIPHON_ERROR_CANCELLED;
+    job->error = CILENT_ERROR_CANCELLED;
   }
 
   platform_post(deliver, job);
@@ -434,14 +434,14 @@ static bool start(void) {
   return !http.stopped;
 }
 
-static ciphon_method method_of(const char *name) {
+static cilent_method method_of(const char *name) {
   static const struct {
     const char *name;
-    ciphon_method method;
+    cilent_method method;
   } methods[] = {
-    {"GET", CIPHON_METHOD_GET},     {"HEAD", CIPHON_METHOD_HEAD},
-    {"POST", CIPHON_METHOD_POST},   {"PUT", CIPHON_METHOD_PUT},
-    {"PATCH", CIPHON_METHOD_PATCH}, {"DELETE", CIPHON_METHOD_DELETE},
+    {"GET", CILENT_METHOD_GET},     {"HEAD", CILENT_METHOD_HEAD},
+    {"POST", CILENT_METHOD_POST},   {"PUT", CILENT_METHOD_PUT},
+    {"PATCH", CILENT_METHOD_PATCH}, {"DELETE", CILENT_METHOD_DELETE},
   };
 
   for (size_t i = 0; i < countof(methods); i++) {
@@ -450,7 +450,7 @@ static ciphon_method method_of(const char *name) {
     }
   }
 
-  return CIPHON_METHOD_GET;
+  return CILENT_METHOD_GET;
 }
 
 static void fail_later(void *arg) {
@@ -489,7 +489,7 @@ HttpOp http_send(const HttpRequest *req, HttpDone done, void *ctx) {
       continue;
     }
 
-    job->headers[job->nheaders++] = (ciphon_header){
+    job->headers[job->nheaders++] = (cilent_header){
       .name = copy(req->headers[i].name),
       .value = copy(req->headers[i].value),
     };
@@ -499,7 +499,7 @@ HttpOp http_send(const HttpRequest *req, HttpDone done, void *ctx) {
 
   if (cookies != nullptr && job->headers != nullptr) {
     job->headers[job->nheaders++] =
-      (ciphon_header){.name = copy("Cookie"), .value = cookies};
+      (cilent_header){.name = copy("Cookie"), .value = cookies};
   }
   else {
     free(cookies);
@@ -581,8 +581,8 @@ void http_shutdown(void) {
 
   for (size_t i = 0; i < HTTP_CLIENTS; i++) {
     if (http.clients[i].send != nullptr) {
-      ciphon_client_release(&http.clients[i]);
-      http.clients[i] = (ciphon_client){};
+      cilent_client_release(&http.clients[i]);
+      http.clients[i] = (cilent_client){};
     }
   }
 

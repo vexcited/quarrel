@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* ========================================================================== */
-/* http, for the api and for images. requests go through ciphon clients,      */
+/* http, for the api and for images. requests go through cilent clients,      */
 /* curl ones, on the blocking pool of a cinc runtime that has a thread of     */
 /* its own. http_send is called from the main thread and its callback runs    */
 /* on the main thread.                                                        */
