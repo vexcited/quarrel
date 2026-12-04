@@ -176,8 +176,6 @@ struct Voice {
 
   Dave *dave;
   uint32_t ssrc, video_ssrc, rtx_ssrc;
-  // the server only reads h.264 from this client when it says so.
-  bool h264;
   // every packet is numbered and sealed in turn, whichever thread sends it.
   pthread_mutex_t send_lock;
   uint32_t nonce;
@@ -189,9 +187,8 @@ struct Voice {
   VideoOut *out;
   bool video_wanted;
   VideoSending sending;
-  // the size the server was last told, and whether it said nobody watches.
+  // the size the server was last told.
   uint32_t told_width, told_height;
-  bool unwatched;
 
   // the pictures received. the media thread reads them with the lock held,
   // the main one changes them with it.
@@ -1256,7 +1253,6 @@ static void stop_media(Voice *v) {
   v->cipher = nullptr;
   v->nonce = 0;
   v->video_ssrc = v->rtx_ssrc = 0;
-  v->unwatched = false;
 
   if (v->encoder != nullptr) {
     opus_encoder_destroy(v->encoder);
@@ -1630,7 +1626,7 @@ static void ask_microphone(Voice *v) {
 // makes what sends the pictures, once they are wanted and the call can
 // carry them.
 static void start_pictures(Voice *v) {
-  if (!v->video_wanted || v->out != nullptr || !v->described || !v->h264 ||
+  if (!v->video_wanted || v->out != nullptr || !v->described ||
       v->video_ssrc == 0) {
     return;
   }
@@ -1643,7 +1639,6 @@ static void start_pictures(Voice *v) {
     return;
   }
 
-  video_out_pause(out, v->unwatched);
   pthread_rwlock_wrlock(&v->out_lock);
   v->out = out;
   pthread_rwlock_unlock(&v->out_lock);
@@ -1694,10 +1689,15 @@ static void on_described(Voice *v, const cima_json *d) {
     opus_encoder_ctl(v->encoder, OPUS_SET_PACKET_LOSS_PERC(10));
   }
 
-  // pictures are h.264 or are not sent: it is all the encoders make.
+  // discord's clients make a decoder for every codec they list, whichever
+  // the server picked, so h.264 still plays.
   const char *codec = json_get_or(d, "video_codec", nullptr);
 
-  v->h264 = codec == nullptr || strcasecmp(codec, "H264") == 0;
+  if (codec != nullptr && strcasecmp(codec, "H264") != 0) {
+    fprintf(stderr, "quarrel: voice: the server picked %s, h.264 is sent\n",
+            codec);
+  }
+
   dave_set_ssrc(v->dave, v->ssrc);
   dave_set_video_ssrc(v->dave, v->video_ssrc);
   dave_selected(v->dave, (uint16_t)json_get_coerce(d, "dave_protocol_version",
@@ -1792,30 +1792,6 @@ static void on_video(Voice *v, const cima_json *d) {
   changed(v);
 }
 
-// the server says which of the pictures sent anyone watches: none are
-// encoded for nobody.
-static void on_wants(Voice *v, const cima_json *d) {
-  char ssrc[12];
-
-  snprintf(ssrc, sizeof ssrc, "%u", v->video_ssrc);
-
-  const cima_json *want = json_get(d, ssrc);
-
-  if (want == nullptr) {
-    want = json_get(d, "any");
-  }
-
-  if (want == nullptr) {
-    return;
-  }
-
-  v->unwatched = json_coerce(want, (int64_t)100) == 0;
-
-  if (v->out != nullptr) {
-    video_out_pause(v->out, v->unwatched);
-  }
-}
-
 static void on_text(void *ctx, const char *data, size_t len) {
   Voice *v = ctx;
   cilo_arena arena = {};
@@ -1866,9 +1842,6 @@ static void on_text(void *ctx, const char *data, size_t len) {
       break;
     case OP_VIDEO:
       on_video(v, d);
-      break;
-    case OP_MEDIA_SINK_WANTS:
-      on_wants(v, d);
       break;
     case OP_CLIENTS_CONNECT:
       CIMA_EACH(user_id, json_items(json_get(d, "user_ids"))) {
@@ -2046,7 +2019,6 @@ Voice *voice_new(Snowflake self_id, const VoiceEvents *e) {
   v->udp = v->wake[0] = v->wake[1] = -1;
   v->seq = -1;
   v->latency = -1;
-  v->h264 = true;
   pthread_mutex_init(&v->send_lock, nullptr);
   pthread_mutex_init(&v->videos_lock, nullptr);
   pthread_rwlock_init(&v->out_lock, nullptr);

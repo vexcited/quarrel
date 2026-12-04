@@ -17,6 +17,8 @@ constexpr size_t PIECE = 1100;
 enum {
   RTCP_SENDER_REPORT = 200,
   RTCP_RECEIVER_REPORT = 201,
+  // the application's own, which discord's server sends its reports in.
+  RTCP_APP = 204,
   // feedback on the transport: which packets to send again.
   RTCP_TRANSPORT = 205,
   // and on the payload: that a keyframe is needed.
@@ -444,6 +446,13 @@ void video_out_rtcp(VideoOut *o, const uint8_t *packet, size_t len) {
     }
     else if (type == RTCP_TRANSPORT || type == RTCP_PAYLOAD) {
       read_feedback(o, type, count, p + 4, size - 4);
+    }
+    // how many watch an ssrc, a block of 12 bytes for each of them. discord's
+    // own client stops its camera at none and starts it again at one, and
+    // does nothing with what the gateway says they want.
+    else if (type == RTCP_APP && size >= 12 && get32(p + 4) == o->ssrc &&
+             memcmp(p + 8, "0SID", 4) == 0) {
+      video_out_pause(o, count == 0);
     }
 
     at += size;

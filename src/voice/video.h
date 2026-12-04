@@ -60,7 +60,8 @@ void video_out_keyframe(VideoOut *o);
 // nobody watches: nothing is encoded until someone does. any thread.
 void video_out_pause(VideoOut *o, bool paused);
 // what the server says of how the packets fare: which to send again, that
-// a keyframe is needed, and how many are lost, which the bitrate follows.
+// a keyframe is needed, how many are lost, which the bitrate follows, and
+// whether anyone watches.
 // `packet` is opened rtcp, one thread at a time.
 void video_out_rtcp(VideoOut *o, const uint8_t *packet, size_t len);
 // tells the server how much was sent, now and then. the thread of
