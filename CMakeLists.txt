@@ -518,8 +518,25 @@ else()
       LINKER:--icf=safe,-O2,-z,pack-relative-relocs)
   endif()
 
-  install(TARGETS quarrel RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    COMPONENT quarrel)
+  install(TARGETS quarrel RUNTIME_DEPENDENCY_SET quarrel_libraries
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT quarrel)
   install(FILES cmake/quarrel.desktop
     DESTINATION ${CMAKE_INSTALL_DATADIR}/applications COMPONENT quarrel)
+
+  # the layers of the macos icon, over the fill its icon.json gives them.
+  foreach(layer body tail)
+    file(READ assets/quarrel/Quarrel.icon/Assets/${layer}.svg svg)
+    string(REGEX MATCH "<path[^>]*>" path "${svg}")
+    string(REPLACE "fill=\"white\"" "fill=\"url(#glyph)\"" path "${path}")
+    string(TOUPPER ${layer} LAYER)
+    set(QUARREL_ICON_${LAYER} "${path}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      assets/quarrel/Quarrel.icon/Assets/${layer}.svg)
+  endforeach()
+  configure_file(cmake/quarrel.svg.in
+    ${CMAKE_CURRENT_BINARY_DIR}/quarrel.svg @ONLY)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/quarrel.svg
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
+    COMPONENT quarrel)
+
 endif()

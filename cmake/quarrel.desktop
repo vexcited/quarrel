@@ -1,8 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Quarrel
-Comment=Chat on Discord
+GenericName=Chat Client
+Comment=One place to quarrel across platforms.
 Exec=quarrel
+Icon=quarrel
 Terminal=false
 Categories=Network;InstantMessaging;Chat;
+Keywords=chat;voice;call;messaging;discord;
 StartupWMClass=quarrel
