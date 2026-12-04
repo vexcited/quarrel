@@ -539,4 +539,7 @@ else()
     DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
     COMPONENT quarrel)
 
+  if(PROJECT_IS_TOP_LEVEL)
+    include(cmake/bundle.cmake)
+  endif()
 endif()
