@@ -38,6 +38,7 @@ sudo dnf swap libcurl-minimal libcurl
 ```
 
 - The build is for the machine it runs on, `-march=native` on x86-64 and `-mcpu=native` on arm64, with link time optimization through lld when it is installed. civue draws on the CPU, with AVX2 where there is on x86-64 and NEON on arm64, where a native build adds what the core has past it: the atomics of ARMv8.1 and the dot products the noise suppression multiplies with. `cmake -DQUARREL_NATIVE=OFF` builds for any processor of the architecture, and `-DQUARREL_LTO=OFF` links faster.
+- `make install` copies Quarrel with its desktop entry and its icon, drawn from the layers of the macOS one. `make bundle` writes an AppImage, a deb and an rpm to `build/bundle/dist`, from a build for any processor of the architecture. It needs `rsvg-convert`, `patchelf`, `dpkg-deb` and `rpmbuild`, and downloads `appimagetool` when there is none. The packages link what the machine that built them has: build on the oldest distribution they should run on, and the deb on a Debian for it to declare its dependencies.
 - Tokens are kept by the Secret Service, as GNOME Keyring or KWallet provide it: without one, Quarrel logs in again at every launch.
 - Sound and cameras go through PipeWire. Echo cancellation is PipeWire's own module, with WebRTC's canceller.
 - Cameras that film in JPEG, as most do at 720p, need libturbojpeg.
