@@ -18,7 +18,7 @@ PREFIX ?= $(HOME)/.local
 APP = build/quarrel
 endif
 
-.PHONY: all run install uninstall clean
+.PHONY: all run install uninstall bundle clean
 
 all: build/build.ninja
 	@cmake --build build
@@ -50,6 +50,19 @@ else ifeq ($(SYSTEM),windows)
 else
 	@rm -f $(PREFIX)/bin/quarrel $(PREFIX)/share/applications/quarrel.desktop \
 	  $(PREFIX)/share/icons/hicolor/scalable/apps/quarrel.svg
+endif
+
+# a build of its own, for any processor of the architecture.
+bundle:
+ifeq ($(SYSTEM),linux)
+	@cmake -S . -B build/bundle -G Ninja -DCMAKE_BUILD_TYPE=Release \
+	  -DQUARREL_NATIVE=OFF -DCMAKE_INSTALL_PREFIX=/usr
+	@cmake --build build/bundle --target appimage
+	@cd build/bundle && cpack
+	@rm -rf build/bundle/dist/_CPack_Packages
+	@ls build/bundle/dist
+else
+	@echo "make bundle packages the Linux version only" && false
 endif
 
 clean:
