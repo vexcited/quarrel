@@ -144,6 +144,10 @@ static void clear_login(Session *s) {
   clear_captcha(s);
 }
 
+static void on_guild_sounds(Session *s, const cima_json *d);
+static void forget_guild_sounds(Session *s, Snowflake guild_id);
+static void on_effect(Session *s, const cima_json *d);
+
 static bool online(const Session *s) {
   return !s->offline && s->api != nullptr && s->token != nullptr;
 }
@@ -1152,6 +1156,16 @@ static void on_dispatch(void *ctx, const char *type, const cima_json *data) {
   else if (strcmp(type, "CALL_CREATE") == 0) {
     ring_try(s);
   }
+  else if (strcmp(type, "SOUNDBOARD_SOUNDS") == 0) {
+    on_guild_sounds(s, data);
+  }
+  else if (strncmp(type, "GUILD_SOUNDBOARD_SOUND", 22) == 0) {
+    // made, changed or deleted: asked again the next time they are wanted.
+    forget_guild_sounds(s, snowflake_of(json_get(data, "guild_id")));
+  }
+  else if (strcmp(type, "VOICE_CHANNEL_EFFECT_SEND") == 0) {
+    on_effect(s, data);
+  }
   else {
     live_dispatch(s, type, data);
   }
@@ -1390,6 +1404,7 @@ static void clear_invite(Session *s) {
   s->joined = false;
 }
 
+static void clear_sounds(Session *s);
 static void clear_forum(Session *s);
 static void clear_friend(Session *s);
 static void clear_bookmarks(Session *s);
@@ -1409,6 +1424,7 @@ static void end_session(Session *s, const char *error) {
   clear_sticker_infos(s);
   clear_profile(s);
   clear_invite(s);
+  clear_sounds(s);
   clear_friend(s);
   gateway_free(s->gateway);
   s->gateway = nullptr;
@@ -1963,6 +1979,7 @@ static void session_free(Session *s) {
   clear_sticker_infos(s);
   clear_profile(s);
   clear_invite(s);
+  clear_sounds(s);
   clear_friend(s);
   wipe(&s->token);
   store_free(s->store);
@@ -4508,6 +4525,212 @@ void session_create_invite(Session *s, Snowflake guild_id) {
   }
 
   changed(s);
+}
+
+/* ========================================================================== */
+/* the soundboard.                                                            */
+/* ========================================================================== */
+
+static void sound_drop(BoardSound *b) {
+  free(b->name);
+  free(b->emoji_name);
+}
+
+static void clear_sounds(Session *s) {
+  for (size_t i = 0; i < s->nsounds; i++) {
+    sound_drop(&s->sounds[i]);
+  }
+
+  free(s->sounds);
+  free(s->sounds_guilds);
+  free(s->sound_error);
+  s->sounds = nullptr;
+  s->sounds_guilds = nullptr;
+  s->sound_error = nullptr;
+  s->nsounds = 0;
+  s->nsounds_guilds = 0;
+  s->neffects = 0;
+  s->sounds_defaults_asked = false;
+}
+
+// takes away the sounds of a guild, or discord's own for 0.
+static void drop_sounds_of(Session *s, Snowflake guild_id) {
+  size_t kept = 0;
+
+  for (size_t i = 0; i < s->nsounds; i++) {
+    if (s->sounds[i].guild_id == guild_id) {
+      sound_drop(&s->sounds[i]);
+    }
+    else {
+      s->sounds[kept++] = s->sounds[i];
+    }
+  }
+
+  s->nsounds = kept;
+}
+
+// puts the sounds of an array in place of the ones held for a guild.
+static void put_sounds(Session *s, Snowflake guild_id, const cima_json *list) {
+  size_t more = json_type(list) == CIMA_JSON_ARRAY ? json_len(list) : 0;
+
+  drop_sounds_of(s, guild_id);
+
+  if (more == 0) {
+    return;
+  }
+
+  BoardSound *grown =
+    realloc(s->sounds, (s->nsounds + more) * sizeof *s->sounds);
+
+  if (grown == nullptr) {
+    cilo_oom((s->nsounds + more) * sizeof *s->sounds);
+  }
+
+  s->sounds = grown;
+
+  CIMA_EACH(item, json_items(list)) {
+    const char *name = json_get_or(item, "name", nullptr);
+    const char *emoji = json_get_or(item, "emoji_name", nullptr);
+    // discord's own are numbered rather than named by a snowflake.
+    Snowflake sound_id = snowflake_of(json_get(item, "sound_id"));
+
+    if (sound_id == 0 || !json_get_or(item, "available", true)) {
+      continue;
+    }
+
+    s->sounds[s->nsounds++] = (BoardSound){
+      .id = sound_id,
+      .guild_id = guild_id,
+      .name = str_dup(name != nullptr ? name : ""),
+      .volume = (float)cima_json_coerce_double(json_get(item, "volume"), 1),
+      .emoji_id = snowflake_of(json_get(item, "emoji_id")),
+      .emoji_name = emoji != nullptr ? str_dup(emoji) : nullptr,
+    };
+  }
+}
+
+static void on_default_sounds(void *ctx, const ApiResponse *res) {
+  Call *call = ctx;
+
+  if (call_stale(call)) {
+    return;
+  }
+
+  Session *s = call->s;
+
+  call_end(call);
+
+  if (res->ok) {
+    put_sounds(s, 0, res->json);
+  }
+  else {
+    // asked again the next time the soundboard opens.
+    s->sounds_defaults_asked = false;
+  }
+
+  changed(s);
+}
+
+static void on_guild_sounds(Session *s, const cima_json *d) {
+  Snowflake guild_id = snowflake_of(json_get(d, "guild_id"));
+
+  if (guild_id != 0) {
+    put_sounds(s, guild_id, json_get(d, "soundboard_sounds"));
+    changed(s);
+  }
+}
+
+static void forget_guild_sounds(Session *s, Snowflake guild_id) {
+  for (size_t i = 0; i < s->nsounds_guilds; i++) {
+    if (s->sounds_guilds[i] == guild_id) {
+      s->sounds_guilds[i] = s->sounds_guilds[--s->nsounds_guilds];
+      return;
+    }
+  }
+}
+
+void session_sounds_want(Session *s, Snowflake guild_id) {
+  if (!online(s)) {
+    return;
+  }
+
+  if (!s->sounds_defaults_asked) {
+    s->sounds_defaults_asked = true;
+    api_default_sounds(s->api, on_default_sounds, call_new(s, 0, 0));
+  }
+
+  for (size_t i = 0; i < s->nsounds_guilds; i++) {
+    if (s->sounds_guilds[i] == guild_id) {
+      return;
+    }
+  }
+
+  if (guild_id == 0 || !gateway_ready(s) ||
+      !gateway_request_sounds(s->gateway, guild_id)) {
+    return;
+  }
+
+  Snowflake *grown = realloc(
+    s->sounds_guilds, (s->nsounds_guilds + 1) * sizeof *s->sounds_guilds);
+
+  if (grown == nullptr) {
+    cilo_oom((s->nsounds_guilds + 1) * sizeof *s->sounds_guilds);
+  }
+
+  s->sounds_guilds = grown;
+  s->sounds_guilds[s->nsounds_guilds++] = guild_id;
+}
+
+static void on_sound_sent(void *ctx, const ApiResponse *res) {
+  Call *call = ctx;
+
+  if (call_stale(call)) {
+    return;
+  }
+
+  Session *s = call->s;
+
+  call_end(call);
+  str_set(&s->sound_error, res->ok ? nullptr : res->error.message);
+  changed(s);
+}
+
+void session_sound_send(Session *s, const BoardSound *sound) {
+  if (!online(s) || s->voice_channel_id == 0 || sound == nullptr) {
+    return;
+  }
+
+  api_send_sound(s->api, s->voice_channel_id, sound->id, sound->guild_id,
+                 sound->emoji_id, sound->emoji_name, on_sound_sent,
+                 call_new(s, s->voice_channel_id, sound->id));
+}
+
+static void on_effect(Session *s, const cima_json *d) {
+  Snowflake sound_id = snowflake_of(json_get(d, "sound_id"));
+
+  // an emoji thrown rather than a sound, or the sound of another call.
+  if (sound_id == 0 || s->voice_channel_id == 0 ||
+      snowflake_of(json_get(d, "channel_id")) != s->voice_channel_id ||
+      s->neffects == countof(s->effects)) {
+    return;
+  }
+
+  s->effects[s->neffects++] = (SoundEffect){
+    .sound_id = sound_id,
+    .user_id = snowflake_of(json_get(d, "user_id")),
+    .volume = (float)cima_json_coerce_double(json_get(d, "sound_volume"), 1),
+  };
+  changed(s);
+}
+
+size_t session_take_effects(Session *s, SoundEffect *out, size_t max) {
+  size_t taken = s->neffects < max ? s->neffects : max;
+
+  memcpy(out, s->effects, taken * sizeof *out);
+  memmove(s->effects, s->effects + taken,
+          (s->neffects - taken) * sizeof *s->effects);
+  s->neffects -= taken;
+  return taken;
 }
 
 /* ========================================================================== */

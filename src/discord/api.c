@@ -1584,6 +1584,45 @@ void api_create_invite(Api *api, Snowflake channel_id, uint32_t max_age,
   cima_json_writer_dispose(&w);
 }
 
+void api_default_sounds(Api *api, ApiDone done, void *ctx) {
+  ApiRequest req = {.method = "GET", .path = "/soundboard-default-sounds"};
+
+  api_request(api, &req, done, ctx);
+}
+
+void api_send_sound(Api *api, Snowflake channel_id, Snowflake sound_id,
+                    Snowflake guild_id, Snowflake emoji_id,
+                    const char *emoji_name, ApiDone done, void *ctx) {
+  char path[96];
+  cima_json_writer w = {};
+
+  snprintf(path, sizeof path, "/channels/%" PRIu64 "/send-soundboard-sound",
+           channel_id);
+
+  json_begin_object(&w);
+  json_key(&w, "sound_id"), snowflake_write(&w, sound_id);
+
+  if (emoji_id != 0) {
+    json_key(&w, "emoji_id"), snowflake_write(&w, emoji_id);
+  }
+  else {
+    json_field(&w, "emoji_id", nullptr);
+  }
+
+  json_field(&w, "emoji_name", emoji_name);
+
+  if (guild_id != 0) {
+    json_key(&w, "source_guild_id"), snowflake_write(&w, guild_id);
+  }
+
+  json_end_object(&w);
+
+  ApiRequest req = {
+    .method = "POST", .path = path, .body = cima_json_writer_text(&w)};
+  api_request(api, &req, done, ctx);
+  cima_json_writer_dispose(&w);
+}
+
 void api_create_guild(Api *api, const char *name, const char *icon,
                       size_t template_index, ApiDone done, void *ctx) {
   cima_json_writer w = {};

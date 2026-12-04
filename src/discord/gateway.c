@@ -59,6 +59,7 @@ enum {
   OP_STREAM_WATCH = 20,
   OP_STREAM_SET_PAUSED = 22,
   OP_REQUEST_FORUM_UNREADS = 28,
+  OP_REQUEST_SOUNDBOARD_SOUNDS = 31,
   OP_GUILD_SUBSCRIPTIONS_BULK = 37,
 };
 
@@ -908,6 +909,24 @@ bool gateway_subscribe(Gateway *g, Snowflake guild_id, Snowflake channel_id,
 
 // learned from the web client: at most 180 posts a request, answered by the
 // FORUM_UNREADS dispatch.
+bool gateway_request_sounds(Gateway *g, Snowflake guild_id) {
+  if (g->status != GATEWAY_READY || guild_id == 0) {
+    return false;
+  }
+
+  cima_json_writer w = {};
+
+  begin_payload(&w, OP_REQUEST_SOUNDBOARD_SOUNDS);
+  json_begin_object(&w);
+  json_key(&w, "guild_ids");
+  json_begin_array(&w);
+  snowflake_write(&w, guild_id);
+  json_end_array(&w);
+  json_end_object(&w);
+  json_end_object(&w);
+  return send_payload(g, &w);
+}
+
 bool gateway_request_forum_unreads(Gateway *g, Snowflake guild_id,
                                    Snowflake forum_id,
                                    const GatewayForumAck *acks, size_t count) {

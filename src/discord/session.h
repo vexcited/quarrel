@@ -196,6 +196,23 @@ typedef struct {
   char *error;
 } SessionHubJoin;
 
+// a sound of the soundboard, one of discord's own when `guild_id` is 0.
+typedef struct {
+  Snowflake id, guild_id;
+  char *name;
+  // how loud its maker wants it, 0 to 1.
+  float volume;
+  // the emoji shown with it: a guild's by its id, or one of unicode.
+  Snowflake emoji_id;
+  char *emoji_name;
+} BoardSound;
+
+// a sound someone played in the call the account is in.
+typedef struct {
+  Snowflake sound_id, user_id;
+  float volume;
+} SoundEffect;
+
 typedef struct {
   // called on the main thread after the state or the store changed.
   // civue_window_wake fits as it is.
@@ -348,6 +365,19 @@ struct Session {
   char *notice;
   bool notice_failed;
   uint64_t notice_version;
+  // the soundboard, see session_sounds_want: discord's sounds then the ones
+  // of the guilds asked for, the guilds asked, and why the last sound sent
+  // did not play.
+  BoardSound *sounds;
+  size_t nsounds;
+  bool sounds_defaults_asked;
+  Snowflake *sounds_guilds;
+  size_t nsounds_guilds;
+  char *sound_error;
+  // the sounds played in the call that session_take_effects did not take
+  // yet.
+  SoundEffect effects[8];
+  size_t neffects;
   // the invite session_create_invite asked for: the guild it is to, its
   // code once discord answered, or why there is none.
   Snowflake invite_guild_id;
@@ -743,6 +773,14 @@ void session_mark_unread(Session *s, Snowflake channel_id,
 // sends the message of `from_channel_id` to `channel_id` as a forward.
 void session_forward(Session *s, Snowflake channel_id,
                      Snowflake from_channel_id, Snowflake message_id);
+// asks once for discord's own sounds, and for the ones of a guild unless 0,
+// see `sounds`.
+void session_sounds_want(Session *s, Snowflake guild_id);
+// plays a sound to everyone of the call the account is in, itself too: it
+// comes back as an effect.
+void session_sound_send(Session *s, const BoardSound *sound);
+// the sounds played in the call since the last time, `max` at most.
+size_t session_take_effects(Session *s, SoundEffect *out, size_t max);
 // asks for an invite link to the guild that lasts a week, or for ever in a
 // hub, see `invite_code`.
 // the same guild is not asked twice while its code is known.

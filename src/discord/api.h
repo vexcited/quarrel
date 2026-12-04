@@ -297,5 +297,13 @@ void api_send_friend_request(Api *api, const char *username,
 // for ever, or finds the one made before. the answer holds its `code`.
 void api_create_invite(Api *api, Snowflake channel_id, uint32_t max_age,
                        ApiDone done, void *ctx);
+// the sounds every soundboard has, an array of them.
+void api_default_sounds(Api *api, ApiDone done, void *ctx);
+// plays a sound of the soundboard to everyone of a voice channel the account
+// is in. `guild_id` is the guild the sound is from, 0 for one of discord's
+// own. the emoji is the sound's, as the client sends it along.
+void api_send_sound(Api *api, Snowflake channel_id, Snowflake sound_id,
+                    Snowflake guild_id, Snowflake emoji_id,
+                    const char *emoji_name, ApiDone done, void *ctx);
 
 #endif
