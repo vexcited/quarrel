@@ -1,6 +1,7 @@
 #ifndef QUARREL_SOUNDS_H
 #define QUARREL_SOUNDS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* ========================================================================== */
@@ -76,6 +77,9 @@ typedef enum : uint8_t {
 // plays a sound, `volume` from 0 to 1 of what the speakers are set to.
 // nothing for one the user turned off.
 void sounds_play(Sound sound, float volume);
+// plays the sound of a file held in memory once, like one of a soundboard,
+// `volume` from 0 to 1 of what the speakers are set to. copied.
+void sounds_clip(const void *bytes, size_t len, float volume);
 // plays a sound once at the speakers' volume, turned off or not.
 void sounds_preview(Sound sound);
 // plays a sound over and over until sounds_stop, as a ringtone goes. one

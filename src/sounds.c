@@ -215,7 +215,16 @@ typedef struct {
   Sound sound;
   float gain;
   Source from;
+  // a clip to play instead of a sound, from malloc, the output's to free.
+  void *clip;
+  size_t clip_len;
 } Request;
+
+// a clip that plays, let go of once it is over by ciren's clock.
+typedef struct {
+  ciren_sound *sound;
+  uint64_t over;
+} Clip;
 
 // a sound to play over and over, while its gain is over 0.
 typedef struct {
@@ -292,6 +301,7 @@ static void *output(void *) {
   ciren_sound *loaded[SOUNDS] = {};
   static Source loaded_from[SOUNDS];
   ciren_voice looping[SOUNDS] = {};
+  Clip clips[16] = {};
   size_t nlooping = 0;
   // by ciren's clock, when the last voice is over.
   uint64_t quiet_at = 0;
@@ -335,6 +345,11 @@ static void *output(void *) {
       for (size_t i = 0; i < SOUNDS; i++) {
         ciren_sound_free(out, loaded[i]);
         loaded[i] = nullptr;
+      }
+
+      for (size_t i = 0; i < countof(clips); i++) {
+        ciren_sound_free(out, clips[i].sound);
+        clips[i].sound = nullptr;
       }
 
       ciren_close(out);
@@ -413,6 +428,44 @@ static void *output(void *) {
     }
 
     if (out == nullptr) {
+      free(r.clip);
+      continue;
+    }
+
+    if (r.clip != nullptr) {
+      Clip *room = nullptr;
+
+      for (size_t i = 0; i < countof(clips); i++) {
+        if (clips[i].sound != nullptr && clips[i].over < ciren_now()) {
+          ciren_sound_free(out, clips[i].sound);
+          clips[i].sound = nullptr;
+        }
+
+        if (clips[i].sound == nullptr) {
+          room = &clips[i];
+        }
+      }
+
+      // more than the device has voices for are not heard anyway.
+      if (room != nullptr) {
+        room->sound = ciren_load_bytes(out, r.clip, r.clip_len);
+      }
+
+      free(r.clip);
+
+      if (room == nullptr) {
+        continue;
+      }
+
+      if (room->sound == nullptr) {
+        fprintf(stderr, "quarrel: a clip could not be decoded\n");
+        continue;
+      }
+
+      room->over =
+        ciren_now() + (uint64_t)(ciren_sound_seconds(room->sound) * 1e9);
+      CIREN_PLAY(out, room->sound, .gain = r.gain);
+      quiet_at = room->over > quiet_at ? room->over : quiet_at;
       continue;
     }
 
@@ -552,6 +605,33 @@ void sounds_play(Sound sound, float volume) {
   }
 
   play(sound, volume);
+}
+
+void sounds_clip(const void *bytes, size_t len, float volume) {
+  float level = devices_output_volume() * volume;
+  Request r = {.gain = level < 1 ? level : 1, .clip_len = len};
+
+  if (r.gain <= 0 || len == 0) {
+    return;
+  }
+
+  r.clip = malloc(len);
+
+  if (r.clip == nullptr) {
+    return;
+  }
+
+  memcpy(r.clip, bytes, len);
+  pthread_mutex_lock(&lock);
+
+  if (output_running() && nrequests < countof(requests)) {
+    requests[nrequests++] = r;
+    r.clip = nullptr;
+    pthread_cond_signal(&asked);
+  }
+
+  pthread_mutex_unlock(&lock);
+  free(r.clip);
 }
 
 void sounds_preview(Sound sound) {

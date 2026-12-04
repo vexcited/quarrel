@@ -1,8 +1,13 @@
 #include "cues.h"
 
+#include <inttypes.h>
 #include <stdcountof.h>
+#include <stddefer.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "http.h"
 #include "voice/voice.h"
 
 // learned from the web client's SoundManager. it keeps what it last saw of
@@ -176,10 +181,100 @@ static void compare(const Session *s, const Seen *before, Seen *now) {
   }
 }
 
-static void follow(const Session *s) {
+/* ========================================================================== */
+/* the soundboard: what someone plays in the call is fetched and heard.       */
+/* ========================================================================== */
+
+// the largest a sound is taken, twice what discord lets one be.
+constexpr size_t CLIP_MOST = 1024 * 1024;
+
+// the sounds heard lately: one played again is not fetched again.
+typedef struct {
+  Snowflake id;
+  void *bytes;
+  size_t len;
+  uint64_t used;
+} Kept;
+
+typedef struct {
+  Snowflake id;
+  float volume;
+} Fetched;
+
+static Kept kept[24];
+static uint64_t kept_uses;
+
+static void on_clip(void *ctx, const HttpResponse *res) {
+  Fetched *f = ctx;
+  Kept *oldest = &kept[0];
+
+  defer free(f);
+
+  if (res->status != 200 || res->body_len == 0) {
+    return;
+  }
+
+  sounds_clip(res->body, res->body_len, f->volume);
+
+  for (size_t i = 1; i < countof(kept); i++) {
+    if (kept[i].used < oldest->used) {
+      oldest = &kept[i];
+    }
+  }
+
+  void *bytes = malloc(res->body_len);
+
+  if (bytes == nullptr) {
+    return;
+  }
+
+  memcpy(bytes, res->body, res->body_len);
+  free(oldest->bytes);
+  *oldest = (Kept){f->id, bytes, res->body_len, ++kept_uses};
+}
+
+static void effect(const SoundEffect *e) {
+  char url[96];
+  float volume = e->volume < 0 ? 0 : e->volume > 1 ? 1 : e->volume;
+
+  for (size_t i = 0; i < countof(kept); i++) {
+    if (kept[i].id == e->sound_id && kept[i].bytes != nullptr) {
+      kept[i].used = ++kept_uses;
+      sounds_clip(kept[i].bytes, kept[i].len, volume);
+      return;
+    }
+  }
+
+  Fetched *f = malloc(sizeof *f);
+
+  if (f == nullptr) {
+    return;
+  }
+
+  *f = (Fetched){e->sound_id, volume};
+  snprintf(url, sizeof url,
+           "https://cdn.discordapp.com/soundboard-sounds/%" PRIu64,
+           e->sound_id);
+  http_send(&(HttpRequest){.url = url, .max_response_len = CLIP_MOST},
+            on_clip, f);
+}
+
+static void effects(Session *s) {
+  SoundEffect played[countof(s->effects)];
+  size_t count = session_take_effects(s, played, countof(played));
+
+  // nothing of a call is heard with the headphones off.
+  for (size_t i = 0; i < count && !s->voice_deaf; i++) {
+    effect(&played[i]);
+  }
+}
+
+static void follow(Session *s) {
   if (s == nullptr || s->account_id == 0) {
     return;
   }
+
+  effects(s);
 
   Seen *before = nullptr;
 
