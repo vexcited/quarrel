@@ -210,6 +210,16 @@ static void share_over(void) {
   platform_post(on_share_over, (void *)share_serial);
 }
 
+static VideoSending sending(const ScreenOptions *o) {
+  return (VideoSending){
+    .most_wide = o->most_wide,
+    .most_tall = o->most_tall,
+    .fps = o->fps,
+    .bitrate = video_bitrate(o->most_wide, o->most_tall, o->fps),
+    .screen = true,
+  };
+}
+
 static void on_picked(void *ctx, bool shared) {
   Stream *st = ctx;
   Session *s = st->s;
@@ -219,14 +229,7 @@ static void on_picked(void *ctx, bool shared) {
     return;
   }
 
-  const ScreenOptions *o = &s->live->options;
-  VideoSending how = {
-    .most_wide = o->most_wide,
-    .most_tall = o->most_tall,
-    .fps = o->fps,
-    .bitrate = video_bitrate(o->most_wide, o->most_tall, o->fps),
-    .screen = true,
-  };
+  VideoSending how = sending(&s->live->options);
 
   s->live->picked = true;
   voice_video_start(st->at.voice, &how);
@@ -270,6 +273,33 @@ bool session_share(Session *s, const ScreenOptions *o) {
 
   changed(s);
   return true;
+}
+
+void session_share_adjust(Session *s, const ScreenOptions *o) {
+  struct Live *l = s->live;
+
+  if (l == nullptr || l->share == nullptr || sharer != s ||
+      !screen_adjusts()) {
+    return;
+  }
+
+  ScreenOptions before = l->options;
+
+  l->options = *o;
+  l->options.chosen = before.chosen;
+  l->options.source = before.source;
+  screen_adjust(&l->options);
+
+  // another size or pace is another encoder, the sound alone is not.
+  if (l->picked && (before.most_wide != o->most_wide ||
+                    before.most_tall != o->most_tall ||
+                    before.fps != o->fps)) {
+    VideoSending how = sending(&l->options);
+
+    voice_video_start(l->share->at.voice, &how);
+  }
+
+  changed(s);
 }
 
 void session_share_stop(Session *s) {

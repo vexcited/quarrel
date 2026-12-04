@@ -14,6 +14,23 @@ constexpr uint64_t LOOK_NANOS = 50 * NSEC_PER_MSEC;
 constexpr double NEARLY = 0.01;
 // the frames of sound interleaved at once.
 constexpr size_t SOUND_FRAMES = 2048;
+// what a preview fits in, in pixels, how long after the last one what there
+// is to share is looked at again, and how much of it is listed.
+constexpr uint32_t PREVIEW_WIDE = 480;
+constexpr uint32_t PREVIEW_TALL = 300;
+constexpr uint64_t AGAIN_NANOS = NSEC_PER_SEC;
+constexpr size_t SOURCES_MAX = 96;
+// the previews taken at once: one after the other is slow to fill a long
+// list, all of them together is a burst.
+constexpr size_t LANES = 4;
+// the smallest window worth sharing, in points: what is under is a part of
+// another, like a toolbar or a badge.
+constexpr double WINDOW_LEAST = 100;
+// sound comes many times a second, silence too. asked for on the way, it
+// now and then never does: the stream is told again after this long, this
+// many times.
+constexpr uint64_t SOUND_NANOS = NSEC_PER_SEC;
+constexpr int SOUND_TRIES = 3;
 
 typedef enum : uint8_t {
   SHARE_PICKING,
@@ -28,6 +45,16 @@ typedef enum : uint8_t {
   ScreenOptions o;
   ScreenEvents e;
   ShareState state;
+  // the system's picker asks what to share, and tells when the user picks
+  // something else.
+  bool asked;
+  // the stream hands its sound over.
+  bool heard;
+  // how it goes on changed while it started, which a stream only takes
+  // once it runs.
+  bool late;
+  // sound came since it was last asked for.
+  atomic_bool sounded;
   SCStream *stream;
   // `picked` said yes and the share is not over: only then do its queues
   // hand anything over.
@@ -80,6 +107,18 @@ static uint64_t now(void) {
   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
 }
 
+static NSString *name_of_display(SCDisplay *display) {
+  for (NSScreen *screen in NSScreen.screens) {
+    NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+
+    if (number.unsignedIntValue == display.displayID) {
+      return screen.localizedName;
+    }
+  }
+
+  return nil;
+}
+
 static void name_of(SCContentFilter *filter) {
   NSString *found = nil;
   SCWindow *window = filter.includedWindows.firstObject;
@@ -91,16 +130,55 @@ static void name_of(SCContentFilter *filter) {
               : window.owningApplication.applicationName;
   }
   else if (display != nil) {
-    for (NSScreen *screen in NSScreen.screens) {
-      NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
-
-      if (number.unsignedIntValue == display.displayID) {
-        found = screen.localizedName;
-      }
-    }
+    found = name_of_display(display);
   }
 
   snprintf(name, sizeof name, "%s", found.UTF8String ?: "");
+}
+
+// the windows a user would call one: on the layer of the applications',
+// titled, and large enough.
+static bool worth(SCWindow *window) {
+  return window.windowLayer == 0 && window.title.length != 0 &&
+         window.owningApplication != nil &&
+         window.frame.size.width >= WINDOW_LEAST &&
+         window.frame.size.height >= WINDOW_LEAST;
+}
+
+static void get_content(void (^then)(SCShareableContent *, NSError *)) {
+  // the windows of the other desktops too, and the hidden ones.
+  [SCShareableContent
+    getShareableContentExcludingDesktopWindows:YES
+                           onScreenWindowsOnly:NO
+                             completionHandler:^(SCShareableContent *content,
+                                                 NSError *error) {
+                               dispatch_async(dispatch_get_main_queue(), ^{
+                                 then(content, error);
+                               });
+                             }];
+}
+
+static SCContentFilter *filter_of(SCShareableContent *content,
+                                  const ScreenSource *source) {
+  if (source->window) {
+    for (SCWindow *window in content.windows) {
+      if (window.windowID == source->id) {
+        return
+          [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+      }
+    }
+
+    return nil;
+  }
+
+  for (SCDisplay *display in content.displays) {
+    if (display.displayID == source->id) {
+      return [[SCContentFilter alloc] initWithDisplay:display
+                                     excludingWindows:@[]];
+    }
+  }
+
+  return nil;
 }
 
 @implementation QuarrelScreenShare
@@ -331,9 +409,12 @@ static void name_of(SCContentFilter *filter) {
   if (type == SCStreamOutputTypeScreen) {
     [self see:sample];
   }
-  else if (type == SCStreamOutputTypeAudio && e.sound != nullptr &&
-           atomic_load(&live)) {
-    [self hear:sample];
+  else if (type == SCStreamOutputTypeAudio) {
+    atomic_store(&sounded, true);
+
+    if (e.sound != nullptr && atomic_load(&live)) {
+      [self hear:sample];
+    }
   }
 }
 
@@ -343,11 +424,15 @@ static void name_of(SCContentFilter *filter) {
 
 // lets go of everything. once it returned nothing of the share runs.
 - (void)close {
-  SCContentSharingPicker *picker = SCContentSharingPicker.sharedPicker;
-
   atomic_store(&over, true);
-  [picker removeObserver:self];
-  picker.active = NO;
+
+  if (asked) {
+    SCContentSharingPicker *picker = SCContentSharingPicker.sharedPicker;
+
+    [picker removeObserver:self];
+    picker.active = NO;
+  }
+
   [stream stopCaptureWithCompletionHandler:nil];
   stream = nil;
 
@@ -394,7 +479,13 @@ static void name_of(SCContentFilter *filter) {
     [self configurationOf:(uint32_t)lround(content.size.width * scale)
                        by:(uint32_t)lround(content.size.height * scale)];
 
-  name_of(filter);
+  if (asked) {
+    name_of(filter);
+  }
+  else {
+    snprintf(name, sizeof name, "%s", o.source.name);
+  }
+
   state = SHARE_STARTING;
   stream = [[SCStream alloc] initWithFilter:filter
                               configuration:c
@@ -405,10 +496,7 @@ static void name_of(SCContentFilter *filter) {
                           type:SCStreamOutputTypeScreen
             sampleHandlerQueue:pictures()
                          error:nil] ||
-      (o.sound && ![stream addStreamOutput:self
-                                      type:SCStreamOutputTypeAudio
-                        sampleHandlerQueue:sounds()
-                                     error:nil])) {
+      (o.sound && ![self listen])) {
     [self end];
     return;
   }
@@ -431,8 +519,118 @@ static void name_of(SCContentFilter *filter) {
         atomic_store(&self->live, true);
         [self watch];
       }
+
+      if (share == self && self->late) {
+        [self configure];
+      }
     });
   }];
+}
+
+- (bool)listen {
+  heard = heard || [stream addStreamOutput:self
+                                      type:SCStreamOutputTypeAudio
+                        sampleHandlerQueue:sounds()
+                                     error:nil];
+  return heard;
+}
+
+- (void)adjust:(const ScreenOptions *)to {
+  ScreenOptions next = o;
+
+  next.fps = to->fps;
+  next.most_wide = to->most_wide;
+  next.most_tall = to->most_tall;
+  next.sound = to->sound;
+
+  // the pictures' queue reads how, as it sizes the stream again.
+  dispatch_sync(pictures(), ^{
+    self->o = next;
+  });
+
+  if (stream == nil) {
+    return;
+  }
+
+  if (next.sound && !heard) {
+    atomic_store(&sounded, false);
+    [self listen];
+    [self await:SOUND_TRIES];
+  }
+  else if (!next.sound && heard) {
+    heard = ![stream removeStreamOutput:self
+                                   type:SCStreamOutputTypeAudio
+                                  error:nil];
+  }
+
+  if (state == SHARE_RUNNING) {
+    [self configure];
+  }
+  else {
+    late = true;
+  }
+}
+
+- (void)await:(int)tries {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)SOUND_NANOS),
+                 dispatch_get_main_queue(), ^{
+                   if (share != self || !self->heard || tries == 0 ||
+                       self->state != SHARE_RUNNING ||
+                       atomic_load(&self->sounded)) {
+                     return;
+                   }
+
+                   fprintf(stderr, "quarrel: the sound of the screen did not "
+                                   "start, it is asked for again\n");
+                   [self configure];
+                   [self await:tries - 1];
+                 });
+}
+
+// the stream takes how it goes on by now, on the pictures' queue, which
+// knows the size of what is shared.
+- (void)configure {
+  SCStream *running = stream;
+
+  late = false;
+  dispatch_async(pictures(), ^{
+    [running updateConfiguration:[self configurationOf:self->source_wide
+                                                    by:self->source_tall]
+               completionHandler:nil];
+  });
+}
+
+// what was chosen in Quarrel is looked for again: it may have gone since.
+- (void)find {
+  get_content(^(SCShareableContent *content, NSError *) {
+    if (share != self || self->state != SHARE_PICKING) {
+      return;
+    }
+
+    SCContentFilter *filter = filter_of(content, &self->o.source);
+
+    if (filter == nil) {
+      [self end];
+      return;
+    }
+
+    [self start:filter];
+  });
+}
+
+- (void)ask {
+  SCContentSharingPicker *picker = SCContentSharingPicker.sharedPicker;
+  SCContentSharingPickerConfiguration *how =
+    [SCContentSharingPickerConfiguration new];
+
+  asked = true;
+  how.allowedPickerModes = SCContentSharingPickerModeSingleWindow |
+                           SCContentSharingPickerModeSingleDisplay;
+  picker.defaultConfiguration = how;
+  picker.maximumStreamCount = @1;
+  [picker addObserver:self];
+  picker.active = YES;
+  [picker present];
 }
 
 - (void)contentSharingPicker:(SCContentSharingPicker *)picker
@@ -488,22 +686,26 @@ bool screen_share(const ScreenOptions *o, const ScreenEvents *e) {
     return false;
   }
 
-  SCContentSharingPicker *picker = SCContentSharingPicker.sharedPicker;
-  SCContentSharingPickerConfiguration *how =
-    [SCContentSharingPickerConfiguration new];
-
   share = [QuarrelScreenShare new];
   share->o = *o;
   share->e = *e;
 
-  how.allowedPickerModes = SCContentSharingPickerModeSingleWindow |
-                           SCContentSharingPickerModeSingleDisplay;
-  picker.defaultConfiguration = how;
-  picker.maximumStreamCount = @1;
-  [picker addObserver:share];
-  picker.active = YES;
-  [picker present];
+  if (o->chosen) {
+    [share find];
+  }
+  else {
+    [share ask];
+  }
+
   return true;
+}
+
+bool screen_adjusts(void) {
+  return true;
+}
+
+void screen_adjust(const ScreenOptions *o) {
+  [share adjust:o];
 }
 
 void screen_stop(void) {
@@ -520,4 +722,221 @@ const char *screen_name(void) {
 
 bool screen_has_sound(void) {
   return true;
+}
+
+/* ========================================================================== */
+/* what there is to share, looked at for as long as the user chooses. main    */
+/* thread.                                                                    */
+/* ========================================================================== */
+
+static ScreenLooks looks;
+static bool looking;
+// one more for every look and unlook: what an older one asked for is
+// dropped.
+static uint64_t look_run;
+// the system asks the user once, then says no without a word.
+static bool requested;
+// the lanes of the look under way that still take previews.
+static size_t lanes;
+
+static void look(uint64_t run);
+
+static bool looks_on(uint64_t run) {
+  return looking && run == look_run;
+}
+
+static void look_again(uint64_t run) {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)AGAIN_NANOS),
+                 dispatch_get_main_queue(), ^{
+                   if (looks_on(run)) {
+                     look(run);
+                   }
+                 });
+}
+
+static void show(CMSampleBufferRef sample, const ScreenSource *source) {
+  CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
+
+  if (pixels == nullptr ||
+      CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) !=
+        kCVReturnSuccess) {
+    return;
+  }
+
+  VideoFrame f = {
+    .format = FRAME_BGRA,
+    .width = (uint32_t)CVPixelBufferGetWidth(pixels),
+    .height = (uint32_t)CVPixelBufferGetHeight(pixels),
+    .planes = {CVPixelBufferGetBaseAddress(pixels)},
+    .strides = {(uint32_t)CVPixelBufferGetBytesPerRow(pixels)},
+    .time = now(),
+    .native = pixels,
+  };
+
+  looks.preview(looks.ctx, source, &f);
+  CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+}
+
+// a picture of every one of a lane in turn, then another look once the
+// last lane is through.
+static void preview(NSArray<SCContentFilter *> *filters, NSData *sources,
+                    size_t at, uint64_t run) {
+  if (at >= filters.count) {
+    if (--lanes == 0) {
+      look_again(run);
+    }
+
+    return;
+  }
+
+  SCContentFilter *filter = filters[at];
+  SCStreamConfiguration *c = [SCStreamConfiguration new];
+  CGRect content = filter.contentRect;
+  double scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 1;
+  uint32_t wide = (uint32_t)lround(content.size.width * scale);
+  uint32_t tall = (uint32_t)lround(content.size.height * scale);
+
+  // a window with no size is one that hides.
+  if (wide < 2 || tall < 2) {
+    preview(filters, sources, at + LANES, run);
+    return;
+  }
+
+  frame_fit(wide, tall, PREVIEW_WIDE, PREVIEW_TALL, &wide, &tall);
+  c.width = wide;
+  c.height = tall;
+  c.pixelFormat = kCVPixelFormatType_32BGRA;
+  c.colorSpaceName = kCGColorSpaceSRGB;
+  c.showsCursor = NO;
+  c.ignoreShadowsSingleWindow = YES;
+
+  [SCScreenshotManager
+    captureSampleBufferWithFilter:filter
+                    configuration:c
+                completionHandler:^(CMSampleBufferRef sample, NSError *) {
+                  if (sample != nullptr) {
+                    CFRetain(sample);
+                  }
+
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                    const ScreenSource *all = sources.bytes;
+
+                    if (sample != nullptr && looks_on(run)) {
+                      show(sample, &all[at]);
+                    }
+
+                    if (sample != nullptr) {
+                      CFRelease(sample);
+                    }
+
+                    if (looks_on(run)) {
+                      preview(filters, sources, at + LANES, run);
+                    }
+                  });
+                }];
+}
+
+static void found(SCShareableContent *content, uint64_t run) {
+  NSMutableArray<SCContentFilter *> *filters = [NSMutableArray new];
+  NSMutableData *sources = [NSMutableData new];
+
+  for (SCDisplay *display in content.displays) {
+    ScreenSource s = {.id = display.displayID};
+
+    snprintf(s.name, sizeof s.name, "%s",
+             name_of_display(display).UTF8String ?: "Screen");
+    [sources appendBytes:&s length:sizeof s];
+    [filters addObject:[[SCContentFilter alloc] initWithDisplay:display
+                                               excludingWindows:@[]]];
+  }
+
+  // the windows in sight before the ones on another desktop.
+  for (int hidden = 0; hidden < 2; hidden++) {
+    for (SCWindow *window in content.windows) {
+      if (!worth(window) || window.onScreen == (hidden != 0) ||
+          filters.count >= SOURCES_MAX) {
+        continue;
+      }
+
+      ScreenSource s = {.id = window.windowID, .window = true};
+
+      snprintf(s.name, sizeof s.name, "%s", window.title.UTF8String ?: "");
+      snprintf(s.app, sizeof s.app, "%s",
+               window.owningApplication.applicationName.UTF8String ?: "");
+      [sources appendBytes:&s length:sizeof s];
+      [filters
+        addObject:[[SCContentFilter alloc]
+                    initWithDesktopIndependentWindow:window]];
+    }
+  }
+
+  looks.listed(looks.ctx, sources.bytes, filters.count, true);
+
+  if (!looks_on(run)) {
+    return;
+  }
+
+  lanes = LANES;
+
+  for (size_t i = 0; i < LANES; i++) {
+    preview(filters, sources, i, run);
+  }
+}
+
+static void look(uint64_t run) {
+  if (!CGPreflightScreenCaptureAccess()) {
+    if (!requested) {
+      requested = true;
+      CGRequestScreenCaptureAccess();
+    }
+
+    looks.listed(looks.ctx, nullptr, 0, false);
+
+    if (looks_on(run)) {
+      look_again(run);
+    }
+
+    return;
+  }
+
+  get_content(^(SCShareableContent *content, NSError *error) {
+    if (!looks_on(run)) {
+      return;
+    }
+
+    if (content != nil) {
+      found(content, run);
+      return;
+    }
+
+    looks.listed(looks.ctx, nullptr, 0,
+                 error.code != SCStreamErrorUserDeclined);
+
+    if (looks_on(run)) {
+      look_again(run);
+    }
+  });
+}
+
+bool screen_lists(void) {
+  return true;
+}
+
+void screen_look(const ScreenLooks *l) {
+  looks = *l;
+  looking = true;
+  look(++look_run);
+}
+
+void screen_unlook(void) {
+  looking = false;
+  look_run++;
+}
+
+void screen_allow(void) {
+  NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:"
+                                    @"com.apple.preference.security"
+                                    @"?Privacy_ScreenCapture"];
+
+  [NSWorkspace.sharedWorkspace openURL:url];
 }

@@ -1145,3 +1145,25 @@ const char *screen_name(void) {
 bool screen_has_sound(void) {
   return pipe_start();
 }
+
+// what there is to share is only shown by the portal's picker, and a share
+// keeps how it started.
+bool screen_lists(void) {
+  return false;
+}
+
+void screen_look(const ScreenLooks *) {
+}
+
+void screen_unlook(void) {
+}
+
+void screen_allow(void) {
+}
+
+bool screen_adjusts(void) {
+  return false;
+}
+
+void screen_adjust(const ScreenOptions *) {
+}
