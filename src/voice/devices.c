@@ -148,6 +148,65 @@ void devices_save_volumes(void) {
   platform_pref_set("voice_output_volume", digits);
 }
 
+typedef struct {
+  uint64_t user_id;
+  bool screen;
+  float volume;
+} Heard;
+
+// the last ones asked for. the rest is read again from what was saved.
+static Heard heard[64];
+static size_t heard_next;
+
+static void heard_key(char out[static 48], uint64_t user_id, bool screen) {
+  snprintf(out, 48, "voice_%s_volume_%llu", screen ? "screen" : "user",
+           (unsigned long long)user_id);
+}
+
+static Heard *heard_of(uint64_t user_id, bool screen) {
+  char key[48];
+
+  for (size_t i = 0; i < countof(heard); i++) {
+    if (heard[i].user_id == user_id && heard[i].screen == screen) {
+      return &heard[i];
+    }
+  }
+
+  Heard *h = &heard[heard_next++ % countof(heard)];
+
+  heard_key(key, user_id, screen);
+  char *saved = platform_pref_get(key);
+
+  *h = (Heard){user_id, screen, 1};
+
+  if (saved != nullptr && saved[0] != '\0') {
+    h->volume = clamp(strtof(saved, nullptr), 2);
+  }
+
+  free(saved);
+  return h;
+}
+
+float devices_user_volume(uint64_t user_id, bool screen) {
+  return user_id == 0 ? 1 : heard_of(user_id, screen)->volume;
+}
+
+void devices_set_user_volume(uint64_t user_id, bool screen, float volume) {
+  if (user_id != 0) {
+    heard_of(user_id, screen)->volume = clamp(volume, 2);
+  }
+}
+
+void devices_save_user_volume(uint64_t user_id, bool screen) {
+  char key[48], digits[16];
+  float volume = devices_user_volume(user_id, screen);
+
+  heard_key(key, user_id, screen);
+  snprintf(digits, sizeof digits, "%.3f", (double)volume);
+  // nothing is kept for the ones left as they were.
+  platform_pref_set(key, volume == 1 ? nullptr : digits);
+}
+
 bool devices_option(VoiceOption option) {
   load();
   return atomic_load_explicit(&options[option], memory_order_relaxed);

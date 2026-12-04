@@ -27,6 +27,13 @@ void devices_set_output_volume(float volume);
 // writes the volumes down, once a slider is let go.
 void devices_save_volumes(void);
 
+// what one user's voice is multiplied by on top of it, 0 to 2, or the sound
+// of the screen they share. main thread.
+float devices_user_volume(uint64_t user_id, bool screen);
+void devices_set_user_volume(uint64_t user_id, bool screen, float volume);
+// writes it down, once the slider is let go.
+void devices_save_user_volume(uint64_t user_id, bool screen);
+
 typedef enum : unsigned char {
   // the packets of a call say they are urgent to the routers on their way.
   VOICE_QOS,

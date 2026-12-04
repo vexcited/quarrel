@@ -70,6 +70,9 @@ bool voice_encrypted(const Voice *v);
 // a muted microphone sends nothing, a deafened call plays nothing.
 void voice_set_mute(Voice *v, bool mute);
 void voice_set_deaf(Voice *v, bool deaf);
+// how loud one user is heard, 0 to 2, or the screen they share when `screen`.
+// kept for the next calls, see devices_user_volume.
+void voice_set_volume(Voice *v, Snowflake user_id, bool screen, float volume);
 // how loud the microphone is, 0 to 1, 0 while muted.
 float voice_input_level(const Voice *v);
 // the microphone could not be used, the call only listens.

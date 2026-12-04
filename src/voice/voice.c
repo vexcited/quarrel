@@ -128,6 +128,8 @@ typedef struct {
   _Atomic(Voice *) writer;
   // when its sound last came, milliseconds.
   atomic_uint_fast64_t heard_at;
+  // what the user set for this one, 0 to 2.
+  _Atomic float gain;
 
   // the media thread's.
   OpusDecoder *decoder;
@@ -338,9 +340,10 @@ static void on_render(void *ctx, float *samples, size_t count)
     s->buffering = false;
 
     uint32_t take = held < count ? held : (uint32_t)count;
+    float gain = atomic_load_explicit(&s->gain, memory_order_relaxed);
 
     for (uint32_t j = 0; j < take; j++) {
-      samples[j] += s->ring[(tail + j) % RING];
+      samples[j] += s->ring[(tail + j) % RING] * gain;
     }
 
     // it ran dry: the next sound waits for some more before it plays.
@@ -1372,6 +1375,7 @@ static Stream *assign(Voice *v, Snowflake user_id, uint32_t ssrc) {
   if (free_one != nullptr) {
     atomic_store(&free_one->user_id, user_id);
     atomic_store(&free_one->heard_at, 0);
+    atomic_store(&free_one->gain, devices_user_volume(user_id, v != host));
     atomic_store(&free_one->writer, v);
     atomic_store(&free_one->ssrc, ssrc);
   }
@@ -2155,6 +2159,23 @@ void voice_set_mute(Voice *v, bool mute) {
 
 void voice_set_deaf(Voice *v, bool deaf) {
   atomic_store(&v->deaf, deaf);
+}
+
+void voice_set_volume(Voice *v, Snowflake user_id, bool screen,
+                      float volume) {
+  Voice *host = host_of(v);
+
+  devices_set_user_volume(user_id, screen, volume);
+  volume = devices_user_volume(user_id, screen);
+
+  for (size_t i = 0; i < STREAMS_MAX; i++) {
+    Stream *s = &host->streams[i];
+
+    if (atomic_load(&s->ssrc) != 0 && atomic_load(&s->user_id) == user_id &&
+        (atomic_load(&s->writer) != host) == screen) {
+      atomic_store(&s->gain, volume);
+    }
+  }
 }
 
 float voice_input_level(const Voice *v) {
