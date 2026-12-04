@@ -24,6 +24,11 @@ constexpr float MENU_WIDTH = 288;
 constexpr float SIDE_WIDTH = 280;
 constexpr float SIDE_ROW = 40;
 constexpr int METER_BARS = 28;
+// the dialog that asks what to share: how wide, how tall its list is at
+// most, and how many of them a row holds.
+constexpr float CHOOSE_WIDTH = 720;
+constexpr float CHOOSE_TALL = 352;
+constexpr int CHOOSE_COLUMNS = 3;
 
 /* ========================================================================== */
 /* who is in the call: each with what their camera films, and beside them     */
@@ -458,6 +463,23 @@ static void share_keep(const App *app) {
   platform_pref_set("voice_share", text);
 }
 
+static ScreenOptions share_options(const App *app) {
+  return (ScreenOptions){
+    .fps = share_fps(app),
+    .most_wide = (uint32_t)share_tall(app) * 16 / 9,
+    .most_tall = share_tall(app),
+    .sound = !app->share_quiet && screen_has_sound(),
+  };
+}
+
+// kept for the next share, and taken by the one under way where it can.
+static void share_set(App *app) {
+  ScreenOptions o = share_options(app);
+
+  share_keep(app);
+  session_share_adjust(app->session, &o);
+}
+
 static void separator(const Look *k) {
   div(flex_shrink_0, h(px(1)), my(1), bg(k->border)) {}
 }
@@ -833,8 +855,8 @@ static void camera_menu(App *app, civue_rect anchor) {
   dismiss(app, card, side_list(app, card), anchor);
 }
 
-// how a screen is shared, for the next time one is: how sharp, how smooth,
-// and with what it plays.
+// how a screen is shared: how sharp, how smooth, and with what it plays.
+// the share under way takes it where the system can, the next one anyway.
 static void share_menu(App *app, civue_rect anchor) {
   const Look *k = &app->look;
   civue_ui *ui = civue_ui_current();
@@ -865,7 +887,7 @@ static void share_menu(App *app, civue_rect anchor) {
         if (radio_row(app, id_at(id("share-tall"), i), label, nullptr,
                       share_tall(app) == TALLS[i])) {
           app->share_tall = TALLS[i];
-          share_keep(app);
+          share_set(app);
         }
       }
 
@@ -878,7 +900,7 @@ static void share_menu(App *app, civue_rect anchor) {
         if (radio_row(app, id_at(id("share-fps"), i), label, nullptr,
                       share_fps(app) == PACES[i])) {
           app->share_fps = PACES[i];
-          share_keep(app);
+          share_set(app);
         }
       }
 
@@ -904,7 +926,7 @@ static void share_menu(App *app, civue_rect anchor) {
         }
       }
 
-      if (session_sharing(app->session)) {
+      if (session_sharing(app->session) && !screen_adjusts()) {
         text("The screen shared now keeps how it started.", px(2), pt(2),
              pb(1), text_size(px(12)), line_height(px(16)),
              text_color(k->faint));
@@ -914,7 +936,7 @@ static void share_menu(App *app, civue_rect anchor) {
 
   if (sound) {
     app->share_quiet = !app->share_quiet;
-    share_keep(app);
+    share_set(app);
   }
 
   dismiss(app, card, (civue_rect){}, anchor);
@@ -940,6 +962,405 @@ void stage_film(App *app, bool on) {
   }
 }
 
+/* ========================================================================== */
+/* what to share: the windows and the screens Quarrel may list, each with     */
+/* what it shows right now, and how they are shared.                          */
+/* ========================================================================== */
+
+typedef struct {
+  ScreenSource at;
+  // what it shows, null before its first preview.
+  Picture *picture;
+} Choice;
+
+static struct {
+  // what the last look listed.
+  Choice *all;
+  size_t count;
+  // a look answered, and the system lets Quarrel list.
+  bool listed, allowed;
+  // the screens are shown rather than the windows.
+  bool screens;
+  // what the user chose, while it is still there.
+  bool chosen;
+  ScreenSource choice;
+} choosing;
+
+static bool same(const ScreenSource *a, const ScreenSource *b) {
+  return a->id == b->id && a->window == b->window;
+}
+
+static Choice *choice_of(const ScreenSource *source) {
+  for (size_t i = 0; i < choosing.count; i++) {
+    if (same(&choosing.all[i].at, source)) {
+      return &choosing.all[i];
+    }
+  }
+
+  return nullptr;
+}
+
+// what is still there keeps its picture.
+static void on_listed(void *, const ScreenSource *sources, size_t count,
+                      bool allowed) {
+  Choice *next = count != 0 ? calloc(count, sizeof *next) : nullptr;
+  bool still = false;
+
+  if (count != 0 && next == nullptr) {
+    return;
+  }
+
+  for (size_t i = 0; i < count; i++) {
+    Choice *before = choice_of(&sources[i]);
+
+    next[i].at = sources[i];
+
+    if (before != nullptr) {
+      next[i].picture = before->picture;
+      before->picture = nullptr;
+    }
+
+    if (choosing.chosen && same(&sources[i], &choosing.choice)) {
+      choosing.choice = sources[i];
+      still = true;
+    }
+  }
+
+  for (size_t i = 0; i < choosing.count; i++) {
+    picture_free(choosing.all[i].picture);
+  }
+
+  free(choosing.all);
+  choosing.all = next;
+  choosing.count = count;
+  choosing.listed = true;
+  choosing.allowed = allowed;
+  choosing.chosen = still;
+  civue_window_wake();
+}
+
+static void on_preview(void *, const ScreenSource *source,
+                       const VideoFrame *f) {
+  Choice *c = choice_of(source);
+
+  if (c == nullptr) {
+    return;
+  }
+
+  if (c->picture == nullptr) {
+    c->picture = picture_new();
+  }
+
+  if (c->picture != nullptr) {
+    picture_show(c->picture, f);
+  }
+}
+
+static void choose_open(App *app) {
+  ScreenLooks looks = {nullptr, on_listed, on_preview};
+
+  app->share_open = true;
+  app->popover = POPOVER_NONE;
+  screen_look(&looks);
+}
+
+static void choose_close(App *app) {
+  screen_unlook();
+
+  for (size_t i = 0; i < choosing.count; i++) {
+    picture_free(choosing.all[i].picture);
+  }
+
+  free(choosing.all);
+  choosing.all = nullptr;
+  choosing.count = 0;
+  choosing.listed = choosing.chosen = false;
+  app->share_open = false;
+}
+
+// shadcn's tabs: a muted list 36 tall, 3 of padding, the active one on a
+// field's ground and edge. true when pressed while off.
+static bool choose_tab(App *app, civue_id id, const char *label, bool on) {
+  const Look *k = &app->look;
+  bool pressed = false;
+
+  div(key(id), flex, items_center, justify_center, h(full), px(3), rounded(lg),
+      border(1), border_color(on ? k->border_strong : CIVUE_CLEAR),
+      style(.bg = on ? k->field : CIVUE_CLEAR),
+      text_color(on ? k->strong : k->subtle), hover(text_color(k->strong)),
+      text_size(px(14)), line_height(px(20)), font_weight(medium),
+      cursor_pointer) {
+    pressed = button().activated && !on;
+    text(label, whitespace_nowrap);
+  }
+
+  return pressed;
+}
+
+// one of what can be shared, `width` wide: what it shows over its name.
+// true when pressed twice, which shares it at once.
+static bool choice(App *app, Choice *c, float width) {
+  const Look *k = &app->look;
+  bool on = choosing.chosen && same(&c->at, &choosing.choice);
+  bool twice = false;
+  uint32_t wide = 0, tall = 0;
+  civue_texture picture =
+    c->picture != nullptr ? picture_texture(c->picture, &wide, &tall) : 0;
+
+  div(key(id_at(id(c->at.window ? "share-window" : "share-screen"), c->at.id)),
+      flex, flex_col, gap(2), flex_shrink_0, w(px(width)), p(2), rounded(xl),
+      border(2), border_color(on ? k->primary : CIVUE_CLEAR),
+      style(.bg = on ? k->hover : CIVUE_CLEAR), hover(bg(k->hover)),
+      cursor_pointer) {
+    civue_button_state state = button();
+
+    if (state.activated) {
+      choosing.chosen = true;
+      choosing.choice = c->at;
+    }
+
+    twice = state.response.double_clicked;
+
+    div(flex, items_center, justify_center, flex_shrink_0, w(full),
+        h(px(floorf((width - 20) * 9 / 16))), rounded(lg), bg(CIVUE_BLACK),
+        overflow_hidden) {
+      if (picture != 0 && wide != 0 && tall != 0) {
+        show(picture, wide, tall, here(), true);
+      }
+      else {
+        glyph(c->at.window ? CIVUE_ICON(mingcute, layout_fill)
+                           : CIVUE_ICON(mingcute, monitor_fill),
+              24, k->faint);
+      }
+    }
+
+    div(flex, flex_col, flex_shrink_0, min_w(0), px(1)) {
+      text(c->at.name, truncate, font_weight(medium), text_color(k->strong));
+
+      if (c->at.window) {
+        text(c->at.app, truncate, text_size(px(12)), line_height(px(16)),
+             text_color(k->subtle));
+      }
+    }
+  }
+
+  return twice;
+}
+
+// the windows or the screens, `width` wide. true when one is to be shared
+// at once.
+static bool choices(App *app, float width) {
+  const Look *k = &app->look;
+  civue_ui *ui = civue_ui_current();
+  float tall = fmaxf(fminf(CHOOSE_TALL, (float)ui->size.y - 380), 120);
+  float each = floorf((width - 8 * (CHOOSE_COLUMNS - 1)) / CHOOSE_COLUMNS);
+  size_t shown = 0;
+  bool go = false;
+
+  div(key(id("share-choices")), flex, flex_wrap, items_start, content_start,
+      gap(2), flex_shrink_0, h(px(tall)), overflow_y_scroll,
+      scrollbars(&app->thin_bars)) {
+    for (size_t i = 0; i < choosing.count; i++) {
+      if (choosing.all[i].at.window == choosing.screens) {
+        continue;
+      }
+
+      go |= choice(app, &choosing.all[i], each);
+      shown++;
+    }
+
+    if (shown == 0) {
+      div(flex, items_center, justify_center, size(full)) {
+        text(!choosing.listed    ? "Looking at what can be shared..."
+             : choosing.screens ? "No screen can be shared."
+                                : "No window can be shared.",
+             text_color(k->faint));
+      }
+    }
+  }
+
+  return go;
+}
+
+// the system keeps what there is from Quarrel: how to let it, and the
+// other way to share.
+static void choose_refused(App *app) {
+  const Look *k = &app->look;
+
+  div(flex, flex_col, items_center, justify_center, gap(3), flex_shrink_0,
+      h(px(200)), px(6), rounded(xl), bg(k->surface)) {
+    glyph(CIVUE_ICON(mingcute, monitor_fill), 28, k->faint);
+    text("Quarrel may not see your screens and windows. Let it record the "
+         "screen in the system's settings, then open Quarrel again, or "
+         "choose in the system's picker.",
+         text_center, text_color(k->subtle));
+
+    if (form_button_small(app, id("share-allow"), "Open System Settings",
+                          BUTTON_SECONDARY, false)) {
+      screen_allow();
+    }
+  }
+}
+
+// a title and the choices of a kind in a row, as the tabs. the index
+// pressed, -1 for none.
+static int choose_among(App *app, civue_id id, const char *title,
+                        const char *const *names, size_t count, size_t on) {
+  const Look *k = &app->look;
+  int pressed = -1;
+
+  div(flex, flex_col, gap(2), flex_shrink_0) {
+    text(title, font_weight(medium), text_color(k->strong));
+
+    div(flex, items_center, flex_shrink_0, h(9), p(px(3)), rounded(lg),
+        bg(k->surface_high)) {
+      for (size_t i = 0; i < count; i++) {
+        if (choose_tab(app, id_at(id, i), names[i], i == on)) {
+          pressed = (int)i;
+        }
+      }
+    }
+  }
+
+  return pressed;
+}
+
+// how sharp, how smooth, and with what it plays.
+static void choose_how(App *app) {
+  const Look *k = &app->look;
+  char talls[countof(TALLS)][8], paces[countof(PACES)][8];
+  const char *tall_names[countof(TALLS)], *pace_names[countof(PACES)];
+  size_t tall = 0, pace = 0;
+  bool sound = false;
+
+  for (size_t i = 0; i < countof(TALLS); i++) {
+    snprintf(talls[i], sizeof talls[i], "%up", TALLS[i]);
+    tall_names[i] = talls[i];
+    tall = share_tall(app) == TALLS[i] ? i : tall;
+  }
+
+  for (size_t i = 0; i < countof(PACES); i++) {
+    snprintf(paces[i], sizeof paces[i], "%u FPS", PACES[i]);
+    pace_names[i] = paces[i];
+    pace = share_fps(app) == PACES[i] ? i : pace;
+  }
+
+  div(flex, flex_wrap, items_end, gap_x(6), gap_y(3), flex_shrink_0) {
+    int picked = choose_among(app, id("share-dialog-tall"), "Resolution",
+                              tall_names, countof(TALLS), tall);
+
+    if (picked >= 0) {
+      app->share_tall = TALLS[picked];
+      share_keep(app);
+    }
+
+    picked = choose_among(app, id("share-dialog-fps"), "Frame Rate",
+                          pace_names, countof(PACES), pace);
+
+    if (picked >= 0) {
+      app->share_fps = PACES[picked];
+      share_keep(app);
+    }
+
+    if (screen_has_sound()) {
+      div(key(id("share-dialog-sound")), flex, items_center, gap(2), h(9),
+          cursor_pointer) {
+        sound = button().activated;
+        sound |= form_checkbox(app, id("share-dialog-sound-box"),
+                               !app->share_quiet);
+        text("Share Sound", font_weight(medium), text_color(k->strong));
+      }
+    }
+  }
+
+  if (sound) {
+    app->share_quiet = !app->share_quiet;
+    share_keep(app);
+  }
+}
+
+void share_dialog(App *app) {
+  const Look *k = &app->look;
+  civue_ui *ui = civue_ui_current();
+  Session *s = app->session;
+  bool close = false, go = false, system = false;
+
+  if (!app->share_open) {
+    return;
+  }
+
+  float width = fminf(CHOOSE_WIDTH, (float)ui->size.x - 32);
+  bool refused = choosing.listed && !choosing.allowed;
+
+  overlay() {
+    div(key(id("share-backdrop")), left(0), top(0), w(px(ui->size.x)),
+        h(px(ui->size.y)), flex, items_center, justify_center, bg(k->scrim)) {
+      close = button().activated;
+
+      div(key(id("share-dialog")), flex, flex_col, gap(4), w(px(width)), p(6),
+          rounded(px(DIALOG_RADIUS)), bg(k->dialog), border(1),
+          border_color(k->border), shadow(lg), text_color(k->text),
+          text_size(px(14)), line_height(px(20))) {
+        // a press on the dialog is not one on what is behind it.
+        button();
+
+        dialog_header(k, "Share Your Screen",
+                      "Choose what the call sees, and how.");
+
+        if (refused) {
+          choose_refused(app);
+        }
+        else {
+          div(flex, items_center, self_start, flex_shrink_0, h(9), p(px(3)),
+              rounded(lg), bg(k->surface_high)) {
+            if (choose_tab(app, id("share-tab-windows"), "Applications",
+                           !choosing.screens)) {
+              choosing.screens = false;
+            }
+
+            if (choose_tab(app, id("share-tab-screens"), "Screens",
+                           choosing.screens)) {
+              choosing.screens = true;
+            }
+          }
+
+          go = choices(app, width - 48);
+        }
+
+        choose_how(app);
+
+        div(flex, items_center, gap(2), flex_shrink_0) {
+          system = form_button(app, id("share-system"), "Use System Picker",
+                               BUTTON_LINK, false);
+
+          div(flex_1) {}
+
+          close |= form_button(app, id("share-cancel"), "Cancel",
+                               BUTTON_OUTLINE, false);
+          go |= form_button(app, id("share-go"), "Go Live", BUTTON_PRIMARY,
+                            refused || !choosing.chosen);
+        }
+      }
+    }
+  }
+
+  if (civue_key_pressed(ui, CIVUE_KEY_ESCAPE)) {
+    close = true;
+  }
+
+  if (system || (go && choosing.chosen)) {
+    ScreenOptions o = share_options(app);
+
+    o.chosen = !system;
+    o.source = choosing.choice;
+    choose_close(app);
+    session_share(s, &o);
+  }
+  else if (close) {
+    choose_close(app);
+  }
+}
+
 void stage_share(App *app) {
   Session *s = app->session;
 
@@ -950,17 +1371,27 @@ void stage_share(App *app) {
 
   share_recall(app);
 
-  ScreenOptions o = {
-    .fps = share_fps(app),
-    .most_wide = (uint32_t)share_tall(app) * 16 / 9,
-    .most_tall = share_tall(app),
-    .sound = !app->share_quiet && screen_has_sound(),
-  };
+  if (screen_lists()) {
+    choose_open(app);
+    return;
+  }
+
+  ScreenOptions o = share_options(app);
 
   session_share(s, &o);
 }
 
 void stage_follow(App *app) {
+  Session *s = app->session;
+
+  // the call ended while the dialog asked what to share, whatever the
+  // window shows by now.
+  if (app->share_open &&
+      (s->voice == nullptr || voice_status(s->voice) != VOICE_CONNECTED ||
+       session_sharing(s))) {
+    choose_close(app);
+  }
+
   if (!app->filming) {
     return;
   }

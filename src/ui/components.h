@@ -76,9 +76,11 @@ void call_cards(App *app);
 void voice_stage(App *app, Channel *c);
 // turns the camera on or off in the account's call.
 void stage_film(App *app, bool on);
-// shares a screen in the account's call, which the system asks for, or
-// stops sharing it.
+// shares a screen in the account's call, asking which where Quarrel may
+// list them and leaving it to the system elsewhere, or stops sharing it.
 void stage_share(App *app);
+// asks what to share and how, while `app->share_open`.
+void share_dialog(App *app);
 // stops the camera once its call is over or the system refused it, and has
 // it follow the one picked. every frame.
 void stage_follow(App *app);

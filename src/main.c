@@ -230,6 +230,7 @@ static void frame(void *ctx, civue_ui *ui) {
       channel_dialogs(app);
       settings_dialog(app);
       voice_switch_dialog(app);
+      share_dialog(app);
       call_cards(app);
       hub_dialogs(app);
       authorize_dialog(app);

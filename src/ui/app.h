@@ -426,6 +426,8 @@ typedef struct {
   uint16_t share_tall;
   uint8_t share_fps;
   bool share_quiet;
+  // the dialog that asks what to share is open.
+  bool share_open;
   // the camera runs for a call rather than for the settings' preview.
   bool filming;
 
