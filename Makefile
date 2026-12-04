@@ -48,7 +48,8 @@ else ifeq ($(SYSTEM),windows)
 	  'HKCU\Software\Classes\CLSID\{8B156694-5CA4-4A65-9B60-0077E494E0C4}' \
 	  //f > /dev/null 2>&1 || true
 else
-	@rm -f $(PREFIX)/bin/quarrel $(PREFIX)/share/applications/quarrel.desktop
+	@rm -f $(PREFIX)/bin/quarrel $(PREFIX)/share/applications/quarrel.desktop \
+	  $(PREFIX)/share/icons/hicolor/scalable/apps/quarrel.svg
 endif
 
 clean:
