@@ -53,8 +53,9 @@ void channel_list(App *app, Guild *guild);
 [[gnu::pure]] civue_icon channel_icon(const Channel *c);
 // who is in the voice channel, under its row. nothing for an empty one.
 void voice_members(App *app, const Channel *c);
-// the call the account is in, over the account's panel: how it goes and
-// the microphone, the sound and the way out. nothing outside a call.
+// the call the account is in, over the account's panel: how it goes, the
+// camera, the share and the way out. the microphone and the sound are on
+// the account's panel under it. nothing outside a call.
 void voice_panel(App *app);
 // the account's panel at the foot of the sidebar, as discord's: who is
 // signed in, the microphone and the sound with their menus, the settings.

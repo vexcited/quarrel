@@ -186,23 +186,6 @@ void voice_panel(App *app) {
     }
 
     div(flex, items_center, gap(1)) {
-      bool muted = s->voice_mute || s->voice_deaf;
-      civue_icon microphone =
-        muted ? CIVUE_ICON(mingcute, mic_off_fill) : CIVUE_ICON(mingcute, mic_fill);
-      civue_icon sound = s->voice_deaf ? CIVUE_ICON(mingcute, headphone_off_fill)
-                                       : CIVUE_ICON(mingcute, headphone_fill);
-
-      if (panel_button(app, id("voice-mute"), microphone,
-                       muted ? "Unmute" : "Mute", muted, k->critical_text)) {
-        session_voice_mute(s, !muted);
-      }
-
-      if (panel_button(app, id("voice-deafen"), sound,
-                       s->voice_deaf ? "Undeafen" : "Deafen", s->voice_deaf,
-                       k->critical_text)) {
-        session_voice_deafen(s, !s->voice_deaf);
-      }
-
       if (live) {
         bool sharing = session_sharing(s);
 
