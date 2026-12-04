@@ -408,15 +408,61 @@ if(APPLE)
     MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION})
   target_link_options(quarrel PRIVATE LINKER:-dead_strip,-S,-x)
 
+  set(icon ${CMAKE_CURRENT_SOURCE_DIR}/assets/quarrel/Quarrel.icon)
+  set(icon_dir ${CMAKE_CURRENT_BINARY_DIR}/icon)
+
+  # actool refuses to compile without a target. an old one only adds the icns
+  # that systems before the layered icons read.
+  set(icon_target ${CMAKE_OSX_DEPLOYMENT_TARGET})
+  if(NOT icon_target)
+    set(icon_target 11.0)
+  endif()
+
+  add_custom_command(
+    OUTPUT ${icon_dir}/Assets.car ${icon_dir}/Quarrel.icns
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${icon_dir}
+    COMMAND xcrun actool ${icon}
+      --compile ${icon_dir}
+      --platform macosx
+      --minimum-deployment-target ${icon_target}
+      --app-icon Quarrel
+      --output-partial-info-plist ${icon_dir}/partial.plist
+      --output-format human-readable-text
+    DEPENDS
+      ${icon}/icon.json
+      ${icon}/Assets/body.svg
+      ${icon}/Assets/tail.svg
+    COMMENT "Compiling Quarrel's icon"
+    VERBATIM)
+
+  target_sources(quarrel PRIVATE
+    ${icon_dir}/Assets.car
+    ${icon_dir}/Quarrel.icns)
+  set_source_files_properties(
+    ${icon_dir}/Assets.car
+    ${icon_dir}/Quarrel.icns
+    PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+
+  # the signature seals the resources and the plist. relinking is what runs
+  # the signing step again once one of them changes.
+  set_property(TARGET quarrel APPEND PROPERTY LINK_DEPENDS
+    ${icon_dir}/Assets.car
+    ${icon_dir}/Quarrel.icns
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/Info.plist)
+
   set(QUARREL_SIGN_IDENTITY "-" CACHE STRING
     "The codesign identity Quarrel is signed with, - for the ad hoc one.")
   if(NOT QUARREL_SIGN_IDENTITY)
     set(QUARREL_SIGN_IDENTITY -)
   endif()
 
+  # launch services reads a bundle again only once its own date moves, and
+  # nothing a build writes inside changes it. the dock kept the icon and the
+  # plist of the first build without the touch.
   add_custom_command(TARGET quarrel POST_BUILD
     COMMAND codesign --force --sign "${QUARREL_SIGN_IDENTITY}"
       $<TARGET_BUNDLE_DIR:quarrel>
+    COMMAND ${CMAKE_COMMAND} -E touch $<TARGET_BUNDLE_DIR:quarrel>
     VERBATIM)
 
   install(TARGETS quarrel BUNDLE DESTINATION . COMPONENT quarrel)
@@ -424,6 +470,9 @@ if(APPLE)
     --sign [==[${QUARREL_SIGN_IDENTITY}]==]
     \"\${CMAKE_INSTALL_PREFIX}/$<TARGET_BUNDLE_DIR_NAME:quarrel>\"
     COMMAND_ERROR_IS_FATAL ANY)" COMPONENT quarrel)
+  install(CODE "file(TOUCH
+    \"\${CMAKE_INSTALL_PREFIX}/$<TARGET_BUNDLE_DIR_NAME:quarrel>\")"
+    COMPONENT quarrel)
 elseif(WIN32)
   enable_language(RC)
   configure_file(cmake/quarrel.rc ${CMAKE_CURRENT_BINARY_DIR}/quarrel.rc @ONLY)

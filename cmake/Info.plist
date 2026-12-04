@@ -8,6 +8,10 @@
   <string>Quarrel</string>
   <key>CFBundleExecutable</key>
   <string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>Quarrel</string>
+  <key>CFBundleIconName</key>
+  <string>Quarrel</string>
   <key>CFBundleIdentifier</key>
   <string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
   <key>CFBundlePackageType</key>
