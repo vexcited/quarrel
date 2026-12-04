@@ -471,6 +471,7 @@ void hub_rows(App *app, Guild *guild) {
                 "Invite People", false, 0)) {
       app->popover = POPOVER_INVITE;
       app->invite_copied = false;
+      app->invite_from_call = false;
       session_create_invite(s, guild->id);
     }
   }

@@ -476,7 +476,8 @@ static void hub_badge(App *app) {
 static void guild_head(App *app, Guild *guild) {
   const Look *k = &app->look;
   bool open =
-    app->popover == POPOVER_GUILD_MENU || app->popover == POPOVER_INVITE;
+    app->popover == POPOVER_GUILD_MENU ||
+    (app->popover == POPOVER_INVITE && !app->invite_from_call);
   civue_rect anchor = {};
 
   div(flex, items_center, flex_shrink_0, h(12), px(1)) {
@@ -519,7 +520,9 @@ static void guild_head(App *app, Guild *guild) {
   }
 
   guild_menu(app, anchor);
-  invite_card(app, anchor);
+  if (!app->invite_from_call) {
+    invite_card(app, anchor, false);
+  }
 }
 
 // what looks like a search opens the launcher, kept to the guild open.

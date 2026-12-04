@@ -125,6 +125,9 @@ typedef enum : uint8_t {
   POPOVER_VOICE_SOUND,
   POPOVER_VOICE_CAMERA,
   POPOVER_VOICE_SHARE,
+  // how loud someone of the call is heard, and the sounds to play in it.
+  POPOVER_VOICE_VOLUME,
+  POPOVER_VOICE_BOARD,
   // the menus of the microphone and of the sound on the account's panel.
   POPOVER_AUDIO_INPUT,
   POPOVER_AUDIO_OUTPUT,
@@ -398,11 +401,26 @@ typedef struct {
   uint8_t new_guild_template;
   char *guild_name, *guild_icon, *guild_icon_error, *guild_invite;
   Captcha join_captcha;
-  // the invite's link was copied since it opened.
-  bool invite_copied;
+  // the invite's link was copied since it opened, and it opened from the
+  // call rather than from the guild's name.
+  bool invite_copied, invite_from_call;
 
-  // the open voice channel shows its chat rather than its call.
+  // the open voice channel shows its chat beside its call, and how wide,
+  // 0 until the preferences were read.
   bool voice_chat;
+  float call_chat_width;
+  // the call of a private channel that has pictures takes the whole page,
+  // its chat hidden, or is as tall over it as the user made it: 0 until the
+  // preferences were read, negative for half the page.
+  bool call_no_chat;
+  float call_height;
+  // the channel whose call is over the whole window, 0 for none, whether
+  // the window went fullscreen for it and was seen so since.
+  Snowflake call_full;
+  bool call_made_full, call_seen_full;
+  // the private channel whose call is filmed as soon as it is joined, 0 for
+  // none.
+  Snowflake film_pending;
   // what a menu of the call lists, by AudioKind, as the machine had them
   // when it opened, with the name of the system's own of each.
   AudioDevice *devices[3];
@@ -421,6 +439,11 @@ typedef struct {
   // whether it is the screen they share rather than them.
   Snowflake stage_focus;
   bool stage_focus_screen;
+  // who POPOVER_VOICE_VOLUME is about, whether it is the screen they share,
+  // and what it opened from.
+  Snowflake volume_user;
+  bool volume_screen;
+  civue_rect volume_anchor;
   // how a screen is shared: how tall and how many pictures a second at
   // most, 0 for what discord gives everyone, and without what it plays.
   uint16_t share_tall;

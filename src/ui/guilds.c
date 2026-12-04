@@ -194,6 +194,7 @@ void guild_menu(App *app, civue_rect anchor) {
   else if (invite) {
     app->popover = POPOVER_INVITE;
     app->invite_copied = false;
+    app->invite_from_call = false;
     session_create_invite(app->session, guild->id);
   }
   else if (hide) {
@@ -209,7 +210,7 @@ void guild_menu(App *app, civue_rect anchor) {
   }
 }
 
-void invite_card(App *app, civue_rect anchor) {
+void invite_card(App *app, civue_rect anchor, bool above) {
   const Guild *guild = app_guild(app);
 
   if (app->popover != POPOVER_INVITE || !guild) {
@@ -220,9 +221,12 @@ void invite_card(App *app, civue_rect anchor) {
   const Session *session = app->session;
   bool mine = session->invite_guild_id == guild->id;
   const char *code = mine ? session->invite_code : nullptr;
+  civue_ui *ui = civue_ui_current();
   char link[96] = "", title[160];
   civue_rect card = {};
   bool copy = false;
+  civue_length over = civue_px((float)(ui->size.y - anchor.y0) + 8);
+  civue_length under = civue_px((float)anchor.y1 + 6);
 
   if (code) {
     snprintf(link, sizeof link, "https://discord.gg/%s", code);
@@ -240,9 +244,11 @@ void invite_card(App *app, civue_rect anchor) {
 
   overlay() {
     div(key(id("invite-card")), flex, flex_col, gap(2), w(px(320)),
-        left(px(card_left(anchor, 320))), top(px(anchor.y1 + 6)), p(4),
-        rounded(xl), bg(k->popover), border(1), border_color(k->border_strong),
-        shadow(lg), text_size(px(14)), line_height(px(18))) {
+        left(px(card_left(anchor, 320))), p(4), rounded(xl), bg(k->popover),
+        border(1), border_color(k->border_strong), shadow(lg),
+        text_size(px(14)), line_height(px(18)),
+        style(.inset[0] = above ? (civue_length){} : under,
+              .inset[2] = above ? over : (civue_length){})) {
       card = here();
 
       text(title, text_size(px(16)), line_height(px(22)),

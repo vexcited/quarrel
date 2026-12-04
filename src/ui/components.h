@@ -42,9 +42,9 @@ void guild_banner(App *app, const Guild *guild);
 // what can be done with the open guild, under `anchor`, while the app shows
 // POPOVER_GUILD_MENU.
 void guild_menu(App *app, civue_rect anchor);
-// a link that invites to the open guild, under `anchor`, while the app
-// shows POPOVER_INVITE.
-void invite_card(App *app, civue_rect anchor);
+// a link that invites to the open guild, under `anchor` or `above` it,
+// while the app shows POPOVER_INVITE.
+void invite_card(App *app, civue_rect anchor, bool above);
 // the friends to start a conversation with, under `anchor`, while the app
 // shows POPOVER_NEW_DM.
 void new_dm(App *app, civue_rect anchor);
@@ -71,10 +71,27 @@ void voice_switch_dialog(App *app);
 // the calls that ring any account, each with who calls and a button to
 // decline and one to answer, over whatever the window shows.
 void call_cards(App *app);
-// the call of a voice channel in place of its chat: who is in it with what
-// their cameras film and the screens they share, and the microphone, the
-// camera, the share and the way out under them.
-void voice_stage(App *app, Channel *c);
+// how a call shares the page with the chat of its channel, as the client's
+// layouts.
+typedef enum : uint8_t {
+  // a private call nobody films in: a band of avatars over the chat.
+  CALL_MINIMUM,
+  // a private call with pictures: over the chat, as tall as the user made
+  // it.
+  CALL_NORMAL,
+  // the whole page, or what a chat beside it leaves.
+  CALL_NO_CHAT,
+} CallLayout;
+
+// the layout the call of the channel takes now.
+CallLayout call_layout(App *app, const Channel *c);
+// the call of a channel over the open node: who is in it with what their
+// cameras film and the screens they share, the channel's header over them,
+// and the microphone, the camera, the share and the way out under them.
+void voice_stage(App *app, Channel *c, CallLayout layout);
+// the header of a channel's page. `over_call` when it is drawn over a call,
+// whose ground it takes.
+void chat_header(App *app, Channel *c, bool over_call);
 // turns the camera on or off in the account's call.
 void stage_film(App *app, bool on);
 // shares a screen in the account's call, asking which where Quarrel may
@@ -83,7 +100,9 @@ void stage_share(App *app);
 // asks what to share and how, while `app->share_open`.
 void share_dialog(App *app);
 // stops the camera once its call is over or the system refused it, and has
-// it follow the one picked. every frame.
+// it follow the one picked. gives the window back once the call that took
+// it whole is over or not shown, and closes the dialog that asks what to
+// share once there is no call to share in. every frame.
 void stage_follow(App *app);
 // stops the camera, unless a call films with it.
 void camera_rest(App *app);

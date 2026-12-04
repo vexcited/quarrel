@@ -17,10 +17,32 @@
 #include "widgets.h"
 
 constexpr float TILE_GAP = 8;
+constexpr float TILE_RADIUS = 8;
 constexpr size_t TILES_MAX = 50;
 // how tall the others are under the tile that is shown large.
-constexpr float STRIP = 108;
+constexpr float STRIP = 112;
+// the avatar of who is in a call, and the one they get when the row of
+// them is wider than the call.
+constexpr float FACE = 80;
+constexpr float FACE_SMALL = 40;
+constexpr float FACE_GAP = 16;
+// the room the header leaves over the tiles, and the tray under them.
+constexpr float TILES_TOP = 56;
+constexpr float TILES_FOOT = 74;
+constexpr float TILES_SIDE = 16;
+// what is around the tiles goes once the pointer rested this long, as the
+// client's.
+constexpr double IDLE_SECONDS = 2;
+constexpr float IDLE_FADE = .2f;
+// the shades behind the header and the tray, and how far the tray is from
+// the call's edges.
+constexpr float SHADE = 160;
+constexpr float TRAY_EDGE = 16;
+// a call that rings beats twice then rests, every so many seconds.
+constexpr double RING_SECONDS = 2.5;
 constexpr float MENU_WIDTH = 288;
+constexpr float BOARD_WIDTH = 420;
+constexpr float BOARD_TALL = 420;
 constexpr float SIDE_WIDTH = 280;
 constexpr float SIDE_ROW = 40;
 constexpr int METER_BARS = 28;
@@ -32,7 +54,8 @@ constexpr int CHOOSE_COLUMNS = 3;
 
 /* ========================================================================== */
 /* who is in the call: each with what their camera films, and beside them     */
-/* the screens that are shared.                                               */
+/* the screens that are shared. learned from the client's stylesheets and     */
+/* scripts, whose measures these are.                                         */
 /* ========================================================================== */
 
 typedef struct {
@@ -41,6 +64,199 @@ typedef struct {
   // than them.
   bool rung, screen;
 } Tile;
+
+// what a call is drawn with this frame.
+typedef struct {
+  CallLayout layout;
+  // the account is in it.
+  bool here_now;
+  // how much of what goes while the pointer rests shows, 0 to 1.
+  float shown;
+} Stage;
+
+static bool speaks(const Session *s, const Channel *c, Snowflake user_id) {
+  return s->voice && s->voice_channel_id == c->id &&
+         voice_speaking(s->voice, user_id);
+}
+
+static bool has_pictures(App *app, const Channel *c) {
+  const Session *s = app->session;
+  const Store *store = s->store;
+
+  if (s->voice_channel_id == c->id && (s->voice_video || session_sharing(s))) {
+    return true;
+  }
+
+  for (size_t i = 0; i < store->nvoice_states; i++) {
+    const VoiceState *v = &store->voice_states[i];
+
+    if (v->channel_id == c->id && (v->video || v->streaming)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+CallLayout call_layout(App *app, const Channel *c) {
+  if (!channel_is_private(c)) {
+    return CALL_NO_CHAT;
+  }
+
+  if (!has_pictures(app, c)) {
+    return CALL_MINIMUM;
+  }
+
+  return app->call_no_chat ? CALL_NO_CHAT : CALL_NORMAL;
+}
+
+// everyone in the call, then who a private channel's call still rings.
+// `rung` holds the states made up for these.
+static size_t people(App *app, const Channel *c, Tile *shown, VoiceState *rung,
+                     size_t count) {
+  const Store *store = app->session->store;
+  const PrivateCall *call = store_call(store, c->id);
+
+  for (size_t i = 0; i < store->nvoice_states && count < TILES_MAX; i++) {
+    if (store->voice_states[i].channel_id == c->id) {
+      shown[count++] = (Tile){.v = &store->voice_states[i]};
+    }
+  }
+
+  for (size_t i = 0; call && i < call->nringing && count < TILES_MAX; i++) {
+    const VoiceState *in = store_voice_state(store, call->ringing[i]);
+
+    if (!in || in->channel_id != c->id) {
+      rung[count] = (VoiceState){.user_id = call->ringing[i]};
+      shown[count] = (Tile){.v = &rung[count], .rung = true};
+      count++;
+    }
+  }
+
+  return count;
+}
+
+// the ring around who a call rings, `width` points thick outside `r`: it
+// comes and grows away twice, then rests, as the client's keyframes have it.
+static void ring_pulse(const Look *k, civue_rect r, float radius, float width,
+                       float grow) {
+  civue_ui *ui = civue_ui_current();
+
+  if (ui->reduce_motion) {
+    return;
+  }
+
+  double t = fmod(ui->now, RING_SECONDS) / RING_SECONDS;
+  float opacity = 0, scale = 1;
+
+  if (t < .1156) {
+    opacity = (float)(t / .1156);
+  }
+  else if (t < .3902) {
+    float beat = (float)((t - .1156) / (.3902 - .1156));
+
+    opacity = 1 - beat;
+    scale = 1 + grow * beat;
+  }
+  else if (t < .6648) {
+    float beat = (float)((t - .3904) / (.6648 - .3904));
+
+    opacity = 1 - beat;
+    scale = 1 + grow * beat;
+  }
+
+  if (opacity > 0) {
+    double wide = (civue_rect_w(r) + 2 * width) * scale;
+    double tall = (civue_rect_h(r) + 2 * width) * scale;
+    double x = (r.x0 + r.x1) / 2, y = (r.y0 + r.y1) / 2;
+
+    stroke(xywh(x - wide / 2, y - tall / 2, wide, tall),
+           civue_alpha(k->strong, opacity), width, (radius + width) * scale);
+  }
+
+  civue_request_repaint_after(ui, 1.0 / 60);
+}
+
+// a right click in `r` asks how loud someone else is heard, where it was.
+static void volume_asked(App *app, const Tile *t, civue_rect r) {
+  civue_ui *ui = civue_ui_current();
+  const Session *s = app->session;
+  civue_vec2 at = ui->input.mouse;
+
+  if (t->rung || t->v->user_id == s->store->self_id || !ui->input.has_mouse ||
+      !ui->input.pressed[1] || !civue_rect_contains(r, at) ||
+      civue_under_overlay(ui, at)) {
+    return;
+  }
+
+  app->popover = POPOVER_VOICE_VOLUME;
+  app->volume_user = t->v->user_id;
+  app->volume_screen = t->screen;
+  app->volume_anchor = civue_rect_from(at.x, at.y, at.x, at.y);
+}
+
+// someone of a call nobody films in: their avatar, ringed while they speak,
+// with what they turned off at its corner.
+static void face(App *app, const Channel *c, const Tile *t, float size,
+                 civue_color ground) {
+  const Look *k = &app->look;
+  const Session *s = app->session;
+  const VoiceState *v = t->v;
+  bool small = size < FACE;
+  bool speaking = !t->rung && speaks(s, c, v->user_id);
+  // the client's: 16 points of icon in 4 of margin, and none of it small.
+  float badge = small ? 16 : 24, glyph_size = small ? 10 : 16;
+
+  div(key(id_at(id("face"), v->user_id)), relative, flex_shrink_0,
+      size(px(size)), mx(px(FACE_GAP / 2)), cursor_pointer) {
+    civue_rect r = here();
+
+    volume_asked(app, t, r);
+    profile_trigger(app, v->user_id, c->guild_id, PROFILE_RIGHT);
+
+    faded(t->rung ? .3f : 1) {
+      avatar(app, store_user(s->store, v->user_id), c->guild_id, size, false,
+             ground);
+    }
+
+    if (t->rung) {
+      ring_pulse(k, r, size / 2, small ? 1 : 3, .1f);
+    }
+    else if (speaking) {
+      stroke(r, k->positive, 2, size / 2);
+      stroke(xywh(r.x0 + 2, r.y0 + 2, size - 4, size - 4), ground, 1,
+             size / 2 - 2);
+    }
+
+    if (!t->rung && (v->muted || v->deafened)) {
+      div(absolute, right(px(-3)), bottom(px(-3)), flex, items_center,
+          justify_center, size(px(badge + 6)), rounded(full), bg(k->danger),
+          border(3), border_color(ground)) {
+        glyph(v->deafened ? CIVUE_ICON(mingcute, headphone_off_fill)
+                          : CIVUE_ICON(mingcute, mic_off_fill),
+              glyph_size, k->on_danger);
+      }
+    }
+  }
+}
+
+// a call nobody films in: everyone in a row, in the middle of it.
+static void faces(App *app, const Channel *c, civue_rect room,
+                  civue_color ground) {
+  Tile shown[TILES_MAX];
+  VoiceState rung[TILES_MAX];
+  size_t count = people(app, c, shown, rung, 0);
+  float size = (FACE + FACE_GAP) * (float)count > civue_rect_w(room)
+                 ? FACE_SMALL
+                 : FACE;
+
+  div(key(id("stage-faces")), absolute, left(0), top(0), size(full), flex,
+      items_center, justify_center, pb(6), overflow_hidden) {
+    for (size_t i = 0; i < count; i++) {
+      face(app, c, &shown[i], size, ground);
+    }
+  }
+}
 
 // a picture over `r`: all of it with black around it, or cut to its shape.
 static void show(civue_texture picture, uint32_t width, uint32_t height,
@@ -161,19 +377,29 @@ static void screen_close(App *app, const Tile *t) {
   }
 }
 
-static void tile(App *app, const Channel *c, const Tile *t, civue_rect at) {
+// what stands at the foot of a tile: a round ground under an icon.
+static void tile_status(civue_icon icon, bool compact) {
+  div(flex, items_center, justify_center, flex_shrink_0,
+      size(px(compact ? 24 : 32)), rounded(full), bg(rgba(0x0000008f))) {
+    glyph(icon, compact ? 16 : 20, CIVUE_WHITE);
+  }
+}
+
+static void tile(App *app, const Channel *c, const Stage *st, const Tile *t,
+                 civue_rect at) {
   const Look *k = &app->look;
   Session *s = app->session;
   Store *store = s->store;
   const VoiceState *v = t->v;
   float height = (float)(at.y1 - at.y0);
-  float face = fminf(fmaxf(height * 0.3f, 32), 96);
-  bool here_now = s->voice && s->voice_channel_id == c->id;
+  float face = fminf(fmaxf(height * 0.3f, 32), FACE);
+  bool compact = height < 160;
   bool self = v->user_id == store->self_id;
-  bool speaking =
-    !t->screen && here_now && voice_speaking(s->voice, v->user_id);
+  // joined, and the call is made: until then it has no pictures.
+  bool linked = st->here_now && s->voice != nullptr;
+  bool speaking = !t->screen && !t->rung && speaks(s, c, v->user_id);
   const LiveStream *live =
-    t->screen && here_now ? session_stream(s, v->user_id) : nullptr;
+    t->screen && linked ? session_stream(s, v->user_id) : nullptr;
   civue_texture picture = 0;
   uint32_t wide = 0, tall = 0;
 
@@ -182,72 +408,90 @@ static void tile(App *app, const Channel *c, const Tile *t, civue_rect at) {
                 ? voice_picture(live->voice, v->user_id, &wide, &tall)
                 : 0;
   }
-  else if (here_now && self) {
+  else if (linked && self) {
     picture = s->voice_video ? camera_picture(&wide, &tall) : 0;
   }
-  else if (here_now && v->video) {
+  else if (linked && v->video) {
     picture = voice_picture(s->voice, v->user_id, &wide, &tall);
   }
 
   div(key(id_at(id(t->screen ? "tile-screen" : "tile"), v->user_id)), absolute,
       left(px(at.x0)), top(px(at.y0)), w(px(at.x1 - at.x0)), h(px(height)),
-      flex, items_center, justify_center, rounded(xl),
-      bg(t->screen ? CIVUE_BLACK : k->surface), overflow_hidden,
       cursor_pointer) {
     civue_rect r = here();
 
-    if (button().activated) {
-      focus(app, t);
-    }
+    volume_asked(app, t, r);
 
-    if (picture != 0 && wide != 0 && tall != 0) {
-      show(picture, wide, tall, r, t->screen);
-    }
-    else if (t->screen) {
-      screen_waits(app, c, t, live, face, height < 160);
-    }
-    else {
-      avatar(app, store_user(store, v->user_id), c->guild_id, face, false,
-             k->surface);
+    // who is rung is dim until they answer.
+    faded(t->rung ? .3f : 1) {
+      div(key(id("tile-body")), relative, size(full), flex, items_center,
+          justify_center, rounded(px(TILE_RADIUS)),
+          bg(t->screen ? CIVUE_BLACK : k->surface), overflow_hidden) {
+        if (button().activated) {
+          focus(app, t);
+        }
+
+        if (picture != 0 && wide != 0 && tall != 0) {
+          show(picture, wide, tall, r, t->screen);
+        }
+        else if (t->screen) {
+          screen_waits(app, c, t, live, face, compact);
+        }
+        else {
+          avatar(app, store_user(store, v->user_id), c->guild_id, face, false,
+                 k->surface);
+        }
+
+        div(absolute, left(px(compact ? 4 : 12)), right(px(compact ? 4 : 12)),
+            bottom(px(compact ? 4 : 12)), flex, items_end, justify_between,
+            gap(1)) {
+          // the names go with the rest while the pointer rests.
+          faded(st->shown) {
+            div(flex, items_center, gap(1), min_w(0),
+                px(px(compact ? 8 : 12)), py(px(compact ? 4 : 6)),
+                rounded(px(TILE_RADIUS)), bg(rgba(0x0000008f))) {
+              if (t->screen) {
+                glyph(CIVUE_ICON(mingcute, monitor_fill), 16, CIVUE_WHITE);
+              }
+              else if (t->rung) {
+                glyph(CIVUE_ICON(mingcute, phone_outgoing_fill), 16,
+                      CIVUE_WHITE);
+              }
+
+              text(store_display_name(store, c->guild_id, v->user_id),
+                   min_w(0), truncate, text_size(px(14)), line_height(px(18)),
+                   font_weight(medium), text_color(CIVUE_WHITE));
+            }
+          }
+
+          if (!t->screen && !t->rung && v->deafened) {
+            tile_status(CIVUE_ICON(mingcute, headphone_off_fill), compact);
+          }
+          else if (!t->screen && !t->rung && v->muted) {
+            tile_status(CIVUE_ICON(mingcute, mic_off_fill), compact);
+          }
+        }
+
+        if (live) {
+          screen_close(app, t);
+        }
+      }
     }
 
     if (t->rung) {
-      div(absolute, left(0), top(0), size(full), bg(rgba(0x00000099))) {}
+      ring_pulse(k, r, TILE_RADIUS, 3, .025f);
     }
-
-    div(absolute, left(2), bottom(2), flex, items_center, gap(1p5), h(7), px(2),
-        rounded(lg), bg(rgba(0x000000b3)), max_w(2_3)) {
-      if (t->screen) {
-        glyph(CIVUE_ICON(mingcute, monitor_fill), 14, CIVUE_WHITE);
-      }
-      else if (t->rung) {
-        glyph(CIVUE_ICON(mingcute, phone_outgoing_fill), 14, k->faint);
-      }
-      else if (v->deafened) {
-        glyph(CIVUE_ICON(mingcute, headphone_off_fill), 14, k->critical_text);
-      }
-      else if (v->muted) {
-        glyph(CIVUE_ICON(mingcute, mic_off_fill), 14, k->critical_text);
-      }
-
-      text(store_display_name(store, c->guild_id, v->user_id), min_w(0),
-           truncate, text_size(px(14)), line_height(px(18)),
-           font_weight(medium), text_color(CIVUE_WHITE));
-    }
-
-    if (live) {
-      screen_close(app, t);
-    }
-
-    if (speaking) {
-      stroke(r, k->positive, 2, 12);
+    else if (speaking) {
+      stroke(r, k->positive, 2, TILE_RADIUS);
+      stroke(xywh(r.x0 + 2, r.y0 + 2, civue_rect_w(r) - 4, civue_rect_h(r) - 4),
+             CIVUE_BLACK, 1, TILE_RADIUS - 2);
     }
   }
 }
 
 // tiles of 16 by 9 as a grid in `room`, as large as it allows.
-static void grid(App *app, const Channel *c, const Tile *shown, size_t count,
-                 civue_rect room) {
+static void grid(App *app, const Channel *c, const Stage *st,
+                 const Tile *shown, size_t count, civue_rect room) {
   float width = (float)(room.x1 - room.x0), height = (float)(room.y1 - room.y0);
 
   if (!count || width <= 0 || height <= 0) {
@@ -286,17 +530,17 @@ static void grid(App *app, const Channel *c, const Tile *shown, size_t count,
     float x = left + (float)(i % columns) * (tile_width + TILE_GAP);
     float y = top + (float)row * (tile_height + TILE_GAP);
 
-    tile(app, c, &shown[i],
+    tile(app, c, st, &shown[i],
          xywh(room.x0 + x, room.y0 + y, tile_width, tile_height));
   }
 }
 
 // everyone in the call and every screen shared in it: as a grid, or one of
 // them large over a row of the others.
-static void tiles(App *app, const Channel *c, civue_rect room) {
+static void tiles(App *app, const Channel *c, const Stage *st,
+                  civue_rect room) {
   const Session *s = app->session;
   const Store *store = s->store;
-  const PrivateCall *call = store_call(store, c->id);
   Tile shown[TILES_MAX];
   VoiceState rung[TILES_MAX];
   size_t count = 0, large = TILES_MAX;
@@ -312,22 +556,7 @@ static void tiles(App *app, const Channel *c, civue_rect room) {
     }
   }
 
-  for (size_t i = 0; i < store->nvoice_states && count < TILES_MAX; i++) {
-    if (store->voice_states[i].channel_id == c->id) {
-      shown[count++] = (Tile){.v = &store->voice_states[i]};
-    }
-  }
-
-  // who a private channel's call rings comes after who is in it.
-  for (size_t i = 0; call && i < call->nringing && count < TILES_MAX; i++) {
-    const VoiceState *in = store_voice_state(store, call->ringing[i]);
-
-    if (!in || in->channel_id != c->id) {
-      rung[count] = (VoiceState){.user_id = call->ringing[i]};
-      shown[count] = (Tile){.v = &rung[count], .rung = true};
-      count++;
-    }
-  }
+  count = people(app, c, shown, rung, count);
 
   for (size_t i = 0; i < count; i++) {
     if (app->stage_focus == shown[i].v->user_id &&
@@ -339,7 +568,7 @@ static void tiles(App *app, const Channel *c, civue_rect room) {
   float width = (float)(room.x1 - room.x0), height = (float)(room.y1 - room.y0);
 
   if (large == TILES_MAX || count == 1 || height < 2 * STRIP) {
-    grid(app, c, shown, count, room);
+    grid(app, c, st, shown, count, room);
     return;
   }
 
@@ -351,7 +580,7 @@ static void tiles(App *app, const Channel *c, civue_rect room) {
   float left = (width - (float)(count - 1) * strip_width -
                 TILE_GAP * (float)(count - 2)) / 2;
 
-  tile(app, c, &first,
+  tile(app, c, st, &first,
        xywh(room.x0, room.y0, width, height - strip - TILE_GAP));
 
   for (size_t i = 0, at = 0; i < count; i++) {
@@ -359,10 +588,132 @@ static void tiles(App *app, const Channel *c, civue_rect room) {
       continue;
     }
 
-    tile(app, c, &shown[i],
+    tile(app, c, st, &shown[i],
          xywh(room.x0 + left + (float)at * (strip_width + TILE_GAP),
               room.y1 - strip, strip_width, strip));
     at++;
+  }
+}
+
+// black over the top of `r`, or over its foot when `up`, easing out as the
+// client's gradient does.
+static void shade(civue_rect r, bool up, float opacity) {
+  static const float STOPS[][2] = {
+    {0, 1},        {.19f, .738f},  {.34f, .541f},  {.47f, .382f}, {.565f, .278f},
+    {.65f, .194f}, {.73f, .126f},  {.802f, .075f}, {.861f, .042f},
+    {.91f, .021f}, {.952f, .008f}, {.982f, .002f}, {1, 0},
+  };
+  constexpr float BAND = 4;
+  float tall = fminf(SHADE, (float)civue_rect_h(r));
+
+  for (float y = 0; y < tall; y += BAND) {
+    float at = (y + BAND / 2) / SHADE, alpha = 0;
+
+    for (size_t i = 1; i < countof(STOPS); i++) {
+      if (at <= STOPS[i][0]) {
+        float along = (at - STOPS[i - 1][0]) / (STOPS[i][0] - STOPS[i - 1][0]);
+
+        alpha = STOPS[i - 1][1] + (STOPS[i][1] - STOPS[i - 1][1]) * along;
+        break;
+      }
+    }
+
+    fill(up ? xywh(r.x0, r.y1 - y - BAND, civue_rect_w(r), BAND)
+            : xywh(r.x0, r.y0 + y, civue_rect_w(r), BAND),
+         civue_alpha(CIVUE_BLACK, alpha * opacity), 0);
+  }
+}
+
+// a voice channel the account is not in: who is, and the way in.
+static void lobby(App *app, const Channel *c, civue_rect room) {
+  const Look *k = &app->look;
+  Store *store = app->session->store;
+  const VoiceState *in[6];
+  size_t count = 0, shown = 0;
+  char name[128], who[256];
+  bool join = false;
+
+  for (size_t i = 0; i < store->nvoice_states; i++) {
+    if (store->voice_states[i].channel_id == c->id) {
+      if (shown < countof(in)) {
+        in[shown++] = &store->voice_states[i];
+      }
+
+      count++;
+    }
+  }
+
+  store_channel_name(store, c, name, sizeof name);
+
+  if (count == 0) {
+    snprintf(who, sizeof who, "No one is currently in voice");
+  }
+  else if (count == 1) {
+    snprintf(who, sizeof who, "%s is currently in voice",
+             store_display_name(store, c->guild_id, in[0]->user_id));
+  }
+  else if (count == 2) {
+    snprintf(who, sizeof who, "%s and %s are currently in voice",
+             store_display_name(store, c->guild_id, in[0]->user_id),
+             store_display_name(store, c->guild_id, in[1]->user_id));
+  }
+  else {
+    snprintf(who, sizeof who,
+             "%s, %s, and %zu other%s are currently in voice",
+             store_display_name(store, c->guild_id, in[0]->user_id),
+             store_display_name(store, c->guild_id, in[1]->user_id),
+             count - 2, count == 3 ? "" : "s");
+  }
+
+  // the haze the client has behind it, from the top.
+  for (float y = 0; y < civue_rect_h(room) * .6f; y += 4) {
+    float along = y / ((float)civue_rect_h(room) * .6f);
+
+    fill(xywh(room.x0, room.y0 + y, civue_rect_w(room), 4),
+         civue_alpha(k->primary, .22f * (1 - along) * (1 - along)), 0);
+  }
+
+  div(key(id("stage-lobby")), absolute, left(0), top(0), size(full), flex,
+      flex_col, items_center, justify_center, gap(6), px(4)) {
+    if (shown) {
+      // four of them are two rows of two.
+      div(flex, flex_wrap, justify_center,
+          max_w(px(shown == 4 ? 2 * 168 : 3 * 168))) {
+        for (size_t i = 0; i < shown; i++) {
+          div(key(id_at(id("lobby-tile"), in[i]->user_id)), flex, items_center,
+              justify_center, flex_shrink_0, w(px(160)), h(px(90)), m(1),
+              rounded(px(TILE_RADIUS)), bg(k->surface)) {
+            avatar(app, store_user(store, in[i]->user_id), c->guild_id, 40,
+                   false, k->surface);
+          }
+        }
+      }
+    }
+
+    div(flex, flex_col, items_center, gap(2), max_w(3_4)) {
+      text(name, max_w(full), truncate, text_size(px(24)), line_height(px(30)),
+           font_weight(semibold), text_color(CIVUE_WHITE));
+      text(who, max_w(full), truncate, text_size(px(14)), line_height(px(18)),
+           text_color(k->text));
+    }
+
+    if (store_can(store, c, PERM_CONNECT)) {
+      div(key(id("stage-join")), flex, items_center, justify_center, h(10),
+          px(4), rounded(lg), bg(CIVUE_WHITE), hover(bg(rgb(0xe3e5e8))),
+          active(bg(rgb(0xd4d7dc))), text_size(px(14)), line_height(px(18)),
+          font_weight(medium), text_color(CIVUE_BLACK), cursor_pointer) {
+        join = button().activated;
+        text("Join Voice");
+      }
+    }
+    else {
+      text("You may not join this channel.", text_size(px(14)),
+           line_height(px(18)), text_color(k->faint));
+    }
+  }
+
+  if (join) {
+    voice_join(app, c->id);
   }
 }
 
@@ -737,6 +1088,170 @@ static void sound_menu(App *app, civue_rect anchor) {
   dismiss(app, card, side_list(app, card), anchor);
 }
 
+// how loud one of the call is heard, over where it was asked.
+static void volume_menu(App *app, const Channel *c) {
+  const Look *k = &app->look;
+  civue_ui *ui = civue_ui_current();
+  Session *s = app->session;
+  Snowflake user_id = app->volume_user;
+  bool screen = app->volume_screen, let_go = false;
+  civue_rect anchor = app->volume_anchor, card = {};
+  char percent[8];
+
+  if (app->popover != POPOVER_VOICE_VOLUME || user_id == 0) {
+    return;
+  }
+
+  civue_rect room = overlay_room();
+  float volume = devices_user_volume(user_id, screen);
+  float left = fminf((float)anchor.x0, (float)room.x1 - MENU_WIDTH - 8);
+  // kept under the top of the window when asked from up there.
+  float bottom = fminf((float)(ui->size.y - anchor.y0) + 8,
+                       (float)(ui->size.y - room.y0) - 96);
+
+  snprintf(percent, sizeof percent, "%d%%", (int)roundf(volume * 100));
+
+  overlay() {
+    div(key(id("volume-menu")), flex, flex_col, gap(2),
+        left(px(fmaxf(left, (float)room.x0 + 8))), bottom(px(bottom)),
+        w(px(MENU_WIDTH)), p(2), pb(4), rounded(xl), bg(k->popover),
+        border(1), border_color(k->border_strong), shadow(lg),
+        text_size(px(14)), line_height(px(18))) {
+      card = here();
+
+      div(flex, items_center, gap(2), flex_shrink_0, px(2), pt(2)) {
+        text(store_display_name(s->store, c->guild_id, user_id), min_w(0),
+             truncate, font_weight(medium), text_color(k->strong));
+        text(screen ? "Stream Volume" : "User Volume", flex_1, min_w(0),
+             truncate, text_color(k->subtle));
+        text(percent, flex_shrink_0, text_color(k->subtle));
+      }
+
+      volume = volume_slider(app, id("user-volume"), volume, 2, &let_go);
+    }
+  }
+
+  if (s->voice) {
+    voice_set_volume(s->voice, user_id, screen, volume);
+  }
+  else {
+    devices_set_user_volume(user_id, screen, volume);
+  }
+
+  if (let_go) {
+    devices_save_user_volume(user_id, screen);
+  }
+
+  dismiss(app, card, card, anchor);
+}
+
+// the sounds of a soundboard that are `guild_id`'s, three to a row. the
+// one pressed, or null.
+static const BoardSound *board_sounds(App *app, Snowflake guild_id,
+                                      const char *title) {
+  const Look *k = &app->look;
+  const Session *s = app->session;
+  const BoardSound *pressed = nullptr;
+  size_t count = 0;
+
+  for (size_t i = 0; i < s->nsounds; i++) {
+    count += s->sounds[i].guild_id == guild_id;
+  }
+
+  if (count == 0) {
+    return nullptr;
+  }
+
+  text(title, flex_shrink_0, px(1), pt(1), text_size(px(12)),
+       line_height(px(16)), font_weight(semibold), text_color(k->subtle));
+
+  div(grid, grid_cols(3), gap(2), flex_shrink_0) {
+    for (size_t i = 0; i < s->nsounds; i++) {
+      const BoardSound *b = &s->sounds[i];
+
+      if (b->guild_id != guild_id) {
+        continue;
+      }
+
+      div(key(id_at(id_at(id("board-sound"), guild_id), b->id)), flex,
+          items_center, gap(px(6)), h(9), min_w(0), px(2), rounded(lg),
+          bg(k->input), border(1), border_color(k->border),
+          hover(bg(k->hover)), active(bg(k->pressed)), cursor_pointer) {
+        if (button().activated) {
+          pressed = b;
+        }
+
+        if (b->emoji_id != 0 || b->emoji_name != nullptr) {
+          emoji_node(app, b->emoji_id, b->emoji_name, 18);
+        }
+
+        text(b->name, flex_1, min_w(0), truncate, font_weight(medium),
+             text_color(k->strong));
+      }
+    }
+  }
+
+  return pressed;
+}
+
+// the soundboard over `anchor`: the guild's sounds, then discord's own.
+static void board_menu(App *app, const Channel *c, civue_rect anchor) {
+  const Look *k = &app->look;
+  civue_ui *ui = civue_ui_current();
+  Session *s = app->session;
+  const Guild *guild = store_guild(s->store, c->guild_id);
+  const BoardSound *pressed = nullptr;
+  civue_rect card = {};
+
+  if (app->popover != POPOVER_VOICE_BOARD) {
+    return;
+  }
+
+  // asked again while it is open, for a gateway that was not ready.
+  session_sounds_want(s, c->guild_id);
+
+  civue_rect room = overlay_room();
+  float left = (float)(anchor.x0 + anchor.x1) / 2 - BOARD_WIDTH / 2;
+
+  left = fminf(left, (float)room.x1 - BOARD_WIDTH - 8);
+
+  overlay() {
+    div(key(id("board-menu")), flex, flex_col, gap(2),
+        left(px(fmaxf(left, (float)room.x0 + 8))),
+        bottom(px(ui->size.y - anchor.y0 + 8)), w(px(BOARD_WIDTH)),
+        max_h(px(BOARD_TALL)), p(3), rounded(xl), bg(k->popover), border(1),
+        border_color(k->border_strong), shadow(lg), text_size(px(14)),
+        line_height(px(18)), overflow_y_scroll) {
+      card = here();
+
+      text("Soundboard", flex_shrink_0, px(1), text_size(px(16)),
+           line_height(px(22)), font_weight(semibold), text_color(k->strong));
+
+      if (s->sound_error) {
+        text(s->sound_error, flex_shrink_0, px(1),
+             text_color(k->critical_text));
+      }
+
+      if (s->nsounds == 0) {
+        text("Loading the sounds...", flex_shrink_0, px(1), py(2),
+             text_color(k->subtle));
+      }
+
+      const BoardSound *own = board_sounds(
+        app, c->guild_id, guild && guild->name ? guild->name : "This Server");
+      const BoardSound *standard = board_sounds(app, 0, "Discord");
+
+      pressed = own ? own : standard;
+    }
+  }
+
+  if (pressed) {
+    session_sound_send(s, pressed);
+  }
+
+  dismiss(app, card, card, anchor);
+}
+
 void audio_menu(App *app, civue_rect anchor, AudioKind kind) {
   const Look *k = &app->look;
   civue_ui *ui = civue_ui_current();
@@ -940,6 +1455,32 @@ static void share_menu(App *app, civue_rect anchor) {
   }
 
   dismiss(app, card, (civue_rect){}, anchor);
+}
+
+/* ========================================================================== */
+/* the call over the whole window.                                            */
+/* ========================================================================== */
+
+static void full_enter(App *app, const Channel *c) {
+  civue_ui *ui = civue_ui_current();
+
+  app->call_full = c->id;
+  // a window the user made fullscreen stays so after.
+  app->call_made_full = !ui->window_fullscreen;
+  app->call_seen_full = false;
+  ui->toggle_fullscreen = app->call_made_full;
+}
+
+static void full_leave(App *app) {
+  civue_ui *ui = civue_ui_current();
+
+  if (app->call_made_full && ui->window_fullscreen) {
+    ui->toggle_fullscreen = true;
+  }
+
+  app->call_full = 0;
+  app->call_made_full = false;
+  app->call_seen_full = false;
 }
 
 /* ========================================================================== */
@@ -1382,6 +1923,7 @@ void stage_share(App *app) {
 }
 
 void stage_follow(App *app) {
+  civue_ui *ui = civue_ui_current();
   Session *s = app->session;
 
   // the call ended while the dialog asked what to share, whatever the
@@ -1390,6 +1932,31 @@ void stage_follow(App *app) {
       (s->voice == nullptr || voice_status(s->voice) != VOICE_CONNECTED ||
        session_sharing(s))) {
     choose_close(app);
+  }
+
+  // the call asked for with its camera is filmed once it is there.
+  if (app->film_pending != 0) {
+    if (s->voice_channel_id != app->film_pending) {
+      app->film_pending = 0;
+    }
+    else if (s->voice && voice_status(s->voice) == VOICE_CONNECTED) {
+      app->film_pending = 0;
+      stage_film(app, true);
+    }
+  }
+
+  if (app->call_full != 0) {
+    const Channel *on = app->settings_open ? nullptr : app_channel(app);
+
+    app->call_seen_full |= app->call_made_full && ui->window_fullscreen;
+
+    // the call ended, something else shows, or the user gave the screen
+    // back through the system.
+    if (on == nullptr || on->id != app->call_full ||
+        s->voice_channel_id != app->call_full ||
+        (app->call_seen_full && !ui->window_fullscreen)) {
+      full_leave(app);
+    }
   }
 
   if (!app->filming) {
@@ -1419,24 +1986,58 @@ void camera_rest(App *app) {
 }
 
 /* ========================================================================== */
-/* the bar under the tiles.                                                   */
+/* the tray under the tiles, as the client's: the microphone and the camera   */
+/* in a group, the share in another, then the way out.                        */
 /* ========================================================================== */
 
-static bool bar_button(App *app, civue_id id, civue_icon icon, float width,
-                       float icon_size, civue_color color, const char *label,
-                       bool quiet) {
+// how a button of the tray is lit: not, as something off that should be
+// on, or as something that is sent.
+typedef enum : uint8_t {
+  TONE_PLAIN,
+  TONE_RED,
+  TONE_GREEN,
+} Tone;
+
+static civue_color tone_ink(const Look *k, Tone tone) {
+  return tone == TONE_RED     ? k->critical_text
+         : tone == TONE_GREEN ? k->positive_text
+                              : k->strong;
+}
+
+// the ground of a button of the tray, `lit` while pointed at or open.
+static civue_color tone_ground(const Look *k, Tone tone, bool lit) {
+  switch (tone) {
+    case TONE_RED:
+      return civue_alpha(k->critical_text, lit ? .16f : .12f);
+    case TONE_GREEN:
+      return civue_alpha(k->positive_text, lit ? .24f : .12f);
+    default:
+      return lit ? k->hover : CIVUE_CLEAR;
+  }
+}
+
+// a button of the tray, 40 points high, its corners `round` by side. true
+// when pressed.
+static bool tray_button(App *app, civue_id id, civue_icon icon, float width,
+                        float icon_size, Tone tone, bool lit,
+                        const float round[4], const char *label) {
   const Look *k = &app->look;
   bool pressed = false;
 
   div(key(id), flex, items_center, justify_center, flex_shrink_0, w(px(width)),
-      h(10), rounded(lg), hover(bg(k->hover)), active(bg(k->pressed)),
+      h(10),
+      style(.radius = {civue_px(round[0]), civue_px(round[1]),
+                       civue_px(round[2]), civue_px(round[3])},
+            .bg = tone_ground(k, tone, lit)),
+      active(bg(tone == TONE_PLAIN ? k->pressed
+                                   : tone_ground(k, tone, true))),
       cursor_pointer) {
     civue_button_state state = button();
 
     pressed = state.activated;
-    glyph(icon, icon_size, color);
+    glyph(icon, icon_size, tone_ink(k, tone));
 
-    if (label && !quiet) {
+    if (label) {
       hint(app, id, &state.response, label, CIVUE_TOOLTIP_ABOVE);
     }
   }
@@ -1444,24 +2045,28 @@ static bool bar_button(App *app, civue_id id, civue_icon icon, float width,
   return pressed;
 }
 
-// a button and the arrow that opens its menu, as one. true when the
+// a button and the arrow that opens its menu, attached. true when the
 // button was pressed, the pair's rect in `anchor`.
-static bool bar_pair(App *app, civue_id id, civue_icon icon, civue_color color,
-                     const char *label, Popover popover, civue_rect *anchor) {
-  const Look *k = &app->look;
+static bool tray_pair(App *app, civue_id id, civue_icon icon, Tone tone,
+                      const char *label, Popover popover, civue_rect *anchor) {
+  civue_ui *ui = civue_ui_current();
   bool open = app->popover == popover;
   bool pressed = false;
 
-  div(key(id), flex, items_center, flex_shrink_0, p(1), rounded(xl),
-      bg(k->surface), border(1), border_color(k->border)) {
+  div(key(id), flex, items_center, flex_shrink_0, gap(px(1))) {
     *anchor = here();
-    pressed = bar_button(app, id_at(id, 1), icon, 40, 20, color, label, open);
 
-    civue_icon arrow = open ? CIVUE_ICON(mingcute, up_fill)
-                            : CIVUE_ICON(mingcute, down_fill);
+    // both light up under the pointer, and while the menu is open.
+    bool lit = open || (ui->input.has_mouse &&
+                        civue_rect_contains(*anchor, ui->input.mouse));
 
-    if (bar_button(app, id_at(id, 2), arrow, 24, 16, k->subtle, nullptr,
-                   true)) {
+    pressed = tray_button(app, id_at(id, 1), icon, 40, 20, tone, lit,
+                          (float[4]){8, 0, 0, 8}, open ? nullptr : label);
+
+    if (tray_button(app, id_at(id, 2),
+                    open ? CIVUE_ICON(mingcute, up_fill)
+                         : CIVUE_ICON(mingcute, down_fill),
+                    20, 16, tone, lit, (float[4]){0, 8, 8, 0}, nullptr)) {
       app_toggle(app, popover);
 
       if (app->popover == popover) {
@@ -1473,147 +2078,373 @@ static bool bar_pair(App *app, civue_id id, civue_icon icon, civue_color color,
   return pressed;
 }
 
-static void controls(App *app, const Channel *c) {
+// the wide button that joins, declines or leaves a call. true when pressed.
+static bool tray_wide(App *app, civue_id id, civue_icon icon, bool join,
+                      const char *label) {
+  const Look *k = &app->look;
+  bool pressed = false;
+
+  div(key(id), flex, items_center, justify_center, flex_shrink_0, w(px(66)),
+      h(px(50)), rounded(xl), border(1), border_color(k->border),
+      bg(join ? k->positive : k->danger),
+      hover(bg(join ? k->positive_hover : k->danger_hover)),
+      active(bg(join ? k->positive_active : k->danger_active)),
+      cursor_pointer) {
+    civue_button_state state = button();
+
+    pressed = state.activated;
+    glyph(icon, 20, join ? k->on_positive : k->on_danger);
+    hint(app, id, &state.response, label, CIVUE_TOOLTIP_ABOVE);
+  }
+
+  return pressed;
+}
+
+// a button at an end of the tray's row: an icon alone. true when pressed,
+// where it is in `at` unless null.
+static bool edge_button(App *app, civue_id id, civue_icon icon,
+                        const char *label, civue_rect *at) {
+  const Look *k = &app->look;
+  bool pressed = false;
+
+  div(key(id), flex, items_center, justify_center, flex_shrink_0, size(8),
+      text_color(k->subtle), hover(text_color(CIVUE_WHITE)), cursor_pointer) {
+    civue_button_state state = button();
+
+    if (at) {
+      *at = here();
+    }
+
+    pressed = state.activated;
+    civue_node_icon(civue_ui_current(), icon,
+                    &CIVUE_NODE_STYLE(.w = civue_px(24), .h = civue_px(24)));
+    hint(app, id, &state.response, label, CIVUE_TOOLTIP_ABOVE);
+  }
+
+  return pressed;
+}
+
+// the tray of a call the account is in.
+static void tray(App *app, const Channel *c, civue_rect *sound,
+                 civue_rect *camera, civue_rect *share, civue_rect *board) {
   const Look *k = &app->look;
   Session *s = app->session;
   Store *store = s->store;
-  civue_rect sound = {}, camera = {}, share = {};
-  bool here_now = s->voice_channel_id == c->id;
+  bool muted = s->voice_mute || s->voice_deaf;
+  // pictures need the call to be there, and the channel to allow them.
+  bool may = store_can(store, c, PERM_STREAM);
+  bool live = s->voice && voice_status(s->voice) == VOICE_CONNECTED;
+  bool filming = s->voice_video, sharing = session_sharing(s);
+  const char *film_label = !may ? "You may not share video here"
+                           : camera_denied() ? "Quarrel may not use the camera"
+                           : filming ? "Turn Off Camera"
+                                     : "Turn On Camera";
+  const char *share_label = !may ? "You may not share video here"
+                            : sharing ? "Stop Sharing"
+                                      : "Share Your Screen";
 
-  div(flex, items_center, justify_center, gap(2), flex_shrink_0, pb(4),
-      text_size(px(14)), line_height(px(18))) {
-    if (!here_now) {
-      if (store_can(store, c, PERM_CONNECT)) {
-        div(key(id("stage-join")), flex, items_center, gap(2), h(10), px(4),
-            rounded(xl), bg(k->primary), hover(bg(k->primary_hover)),
-            active(bg(k->primary_active)), text_color(k->on_primary),
-            cursor_pointer) {
-          if (button().activated) {
-            voice_join(app, c->id);
-          }
-
-          icon(mingcute, phone_fill, size(px(18)));
-          text(channel_is_private(c) ? "Join Call" : "Join Voice",
-               font_weight(semibold));
-        }
-
-        // a call that rings the account is turned down from here too.
-        const PrivateCall *call = store_call(store, c->id);
-
-        if (call && call_rings(store, call)) {
-          div(key(id("stage-decline")), flex, items_center, gap(2), h(10),
-              px(4), rounded(xl), bg(k->danger), hover(bg(k->danger_hover)),
-              active(bg(k->danger_active)), text_color(k->on_danger),
-              cursor_pointer) {
-            if (button().activated) {
-              session_call_decline(s, c->id);
-            }
-
-            icon(mingcute, phone_off_fill, size(px(18)));
-            text("Decline", font_weight(semibold));
-          }
-        }
-      }
-      else {
-        text("You may not join this channel.", text_color(k->faint));
-      }
+  div(flex, items_center, gap(2), flex_shrink_0, p(1), rounded(xl),
+      bg(k->surface_high), border(1), border_color(k->border)) {
+    if (tray_pair(app, id("stage-sound"),
+                  muted ? CIVUE_ICON(mingcute, mic_off_fill)
+                        : CIVUE_ICON(mingcute, mic_fill),
+                  muted ? TONE_RED : TONE_PLAIN, muted ? "Unmute" : "Mute",
+                  POPOVER_VOICE_SOUND, sound)) {
+      session_voice_mute(s, !muted);
     }
-    else {
-      bool muted = s->voice_mute || s->voice_deaf;
-      civue_icon microphone =
-        muted ? CIVUE_ICON(mingcute, mic_off_fill) : CIVUE_ICON(mingcute, mic_fill);
 
-      if (bar_pair(app, id("stage-sound"), microphone,
-                   muted ? k->critical_text : k->strong, muted ? "Unmute" : "Mute",
-                   POPOVER_VOICE_SOUND, &sound)) {
-        session_voice_mute(s, !muted);
-      }
+    if (tray_pair(app, id("stage-camera"),
+                  filming ? CIVUE_ICON(mingcute, camcorder_fill)
+                          : CIVUE_ICON(mingcute, camcorder_off_fill),
+                  filming ? TONE_GREEN : TONE_PLAIN, film_label,
+                  POPOVER_VOICE_CAMERA, camera) &&
+        may && live) {
+      stage_film(app, !filming);
+    }
+  }
 
-      // pictures need the call to be there, and the channel to allow them.
-      bool may = store_can(store, c, PERM_STREAM);
-      bool live = s->voice && voice_status(s->voice) == VOICE_CONNECTED;
-      bool filming = s->voice_video, sharing = session_sharing(s);
-      const char *film_label =
-        !may ? "You may not share video here"
-        : camera_denied() ? "Quarrel may not use the camera"
-        : filming ? "Turn Off Camera"
-                  : "Turn On Camera";
-      const char *share_label = !may ? "You may not share video here"
-                                : sharing ? "Stop Sharing"
-                                          : "Share Your Screen";
+  div(flex, items_center, gap(2), flex_shrink_0, p(1), rounded(xl),
+      bg(k->surface_high), border(1), border_color(k->border)) {
+    if (tray_pair(app, id("stage-share"), CIVUE_ICON(mingcute, monitor_fill),
+                  sharing ? TONE_GREEN : TONE_PLAIN, share_label,
+                  POPOVER_VOICE_SHARE, share) &&
+        may && live) {
+      stage_share(app);
+    }
 
-      if (bar_pair(app, id("stage-camera"),
-                   filming ? CIVUE_ICON(mingcute, camcorder_fill)
-                           : CIVUE_ICON(mingcute, camcorder_off_fill),
-                   filming ? k->positive : may && live ? k->strong : k->faint,
-                   film_label, POPOVER_VOICE_CAMERA, &camera) &&
-          may && live) {
-        stage_film(app, !filming);
-      }
+    // sounds are played to a guild's channel, where its roles allow it.
+    if (c->guild_id != 0 && store_can(store, c, PERM_USE_SOUNDBOARD)) {
+      bool open = app->popover == POPOVER_VOICE_BOARD;
 
-      if (bar_pair(app, id("stage-share"), CIVUE_ICON(mingcute, monitor_fill),
-                   sharing ? k->positive : may && live ? k->strong : k->faint,
-                   share_label, POPOVER_VOICE_SHARE, &share) &&
-          may && live) {
-        stage_share(app);
-      }
+      div(flex_shrink_0) {
+        *board = here();
 
-      div(key(id("stage-leave")), flex, items_center, justify_center, w(16),
-          h(12), flex_shrink_0, rounded(xl), bg(k->danger),
-          hover(bg(k->danger_hover)), active(bg(k->danger_active)),
-          cursor_pointer) {
-        civue_button_state state = button();
-
-        if (state.activated) {
-          session_voice_leave(s);
+        if (tray_button(app, id("stage-board"),
+                        CIVUE_ICON(mingcute, music_fill), 40, 20, TONE_PLAIN,
+                        open, (float[4]){8, 8, 8, 8},
+                        open ? nullptr : "Soundboard")) {
+          app_toggle(app, POPOVER_VOICE_BOARD);
+          str_set(&s->sound_error, nullptr);
         }
-
-        glyph(CIVUE_ICON(mingcute, phone_off_fill), 20, k->on_danger);
-        hint(app, id("stage-leave"), &state.response, "Disconnect",
-             CIVUE_TOOLTIP_ABOVE);
       }
     }
   }
 
-  if (here_now) {
-    sound_menu(app, sound);
-    camera_menu(app, camera);
-    share_menu(app, share);
+  if (tray_wide(app, id("stage-leave"), CIVUE_ICON(mingcute, phone_off_fill),
+                false, "Disconnect")) {
+    if (app->call_full) {
+      full_leave(app);
+    }
+
+    session_voice_leave(s);
   }
 }
 
-void voice_stage(App *app, Channel *c) {
-  const Look *k = &app->look;
-  const Store *store = app->session->store;
-  const PrivateCall *call = store_call(store, c->id);
-  bool anyone = call && call->nringing;
+// the tray of a private channel's call the account is not in: the ways in,
+// filmed or not, and the way to turn it down while it rings.
+static void tray_outside(App *app, const Channel *c) {
+  Session *s = app->session;
+  const PrivateCall *call = store_call(s->store, c->id);
 
-  for (size_t i = 0; i < store->nvoice_states && !anyone; i++) {
-    anyone = store->voice_states[i].channel_id == c->id;
+  if (tray_wide(app, id("stage-join-video"),
+                CIVUE_ICON(mingcute, camcorder_fill), true,
+                "Join Video Call")) {
+    app->film_pending = c->id;
+    voice_join(app, c->id);
   }
 
-  div(key(id("stage")), flex, flex_col, flex_1, min_h(0), bg(CIVUE_BLACK)) {
-    div(key(id("stage-tiles")), relative, flex, items_center, justify_center,
-        flex_1, min_h(0), m(4)) {
-      civue_rect room = here();
+  if (tray_wide(app, id("stage-join"), CIVUE_ICON(mingcute, phone_fill), true,
+                "Join Voice Call")) {
+    voice_join(app, c->id);
+  }
 
-      if (anyone) {
-        tiles(app, c,
-              xywh(0, 0, room.x1 - room.x0, room.y1 - room.y0));
-      }
-      else {
-        text("No one is here yet.", text_color(k->faint));
+  if (call && call_rings(s->store, call) &&
+      tray_wide(app, id("stage-decline"), CIVUE_ICON(mingcute, phone_off_fill),
+                false, "Decline")) {
+    session_call_decline(s, c->id);
+  }
+}
+
+// how much of what is around the tiles shows: all of it while the pointer
+// moves over the call or a menu of it is open, none once it rested or
+// left. a call that does not `hide` always shows it.
+static float stage_shown(App *app, civue_rect r, bool hides) {
+  civue_ui *ui = civue_ui_current();
+  double *moved =
+    civue_memory(ui, id("stage-moved"), sizeof *moved, nullptr);
+  bool hovered = ui->input.has_mouse && civue_rect_contains(r, ui->input.mouse);
+  bool menu = app->popover == POPOVER_VOICE_SOUND ||
+              app->popover == POPOVER_VOICE_CAMERA ||
+              app->popover == POPOVER_VOICE_SHARE ||
+              app->popover == POPOVER_VOICE_VOLUME ||
+              app->popover == POPOVER_VOICE_BOARD ||
+              (app->popover == POPOVER_INVITE && app->invite_from_call);
+
+  if (hovered &&
+      (civue_pointer_moved(ui) || ui->input.pressed[0] || *moved == 0)) {
+    *moved = ui->now;
+  }
+
+  double rested = ui->now - *moved;
+  bool on = !hides || menu || (hovered && rested < IDLE_SECONDS);
+
+  if (hides && !menu && hovered && rested < IDLE_SECONDS) {
+    civue_request_repaint_after(ui, IDLE_SECONDS - rested + .01);
+  }
+
+  if (ui->reduce_motion) {
+    return on ? 1 : 0;
+  }
+
+  return civue_animate(ui, id("stage-shown"), on ? 1 : 0, IDLE_FADE);
+}
+
+void voice_stage(App *app, Channel *c, CallLayout layout) {
+  const Look *k = &app->look;
+  civue_ui *ui = civue_ui_current();
+  Session *s = app->session;
+  Store *store = s->store;
+  const PrivateCall *call = store_call(store, c->id);
+  bool direct = channel_is_private(c);
+  bool full = app->call_full == c->id;
+  civue_color ground = layout == CALL_MINIMUM ? k->surface_high : CIVUE_BLACK;
+  civue_rect sound = {}, camera = {}, share = {}, board = {};
+  Stage st = {.layout = layout, .here_now = s->voice_channel_id == c->id};
+  bool anyone = call && call->nringing;
+  bool chat = false, whole = false, invite = false, loud = false;
+  civue_rect invite_at = {}, loud_at = {};
+  // whose volume the call's own button sets: who is shown large, or the
+  // only other one there.
+  Snowflake heard = app->stage_focus;
+  bool heard_screen = app->stage_focus_screen;
+  size_t others = 0;
+
+  for (size_t i = 0; i < store->nvoice_states; i++) {
+    const VoiceState *v = &store->voice_states[i];
+
+    if (v->channel_id != c->id) {
+      continue;
+    }
+
+    anyone = true;
+
+    if (v->user_id != store->self_id && app->stage_focus == 0) {
+      heard = others++ == 0 ? v->user_id : 0;
+    }
+  }
+
+  if (heard == store->self_id) {
+    heard = 0;
+  }
+
+  div(key(id("stage")), relative, flex_1, min_h(0), w(full)) {
+    civue_rect r = here();
+    float wide = (float)civue_rect_w(r), tall = (float)civue_rect_h(r);
+    // a band of avatars has no room to hide anything in.
+    bool hides = st.here_now && layout != CALL_MINIMUM;
+
+    st.shown = stage_shown(app, r, hides);
+
+    // what was faded out comes back from a little further.
+    float away = ui->reduce_motion ? 0 : (1 - st.shown) * 8;
+
+    if (!direct && !st.here_now) {
+      lobby(app, c, r);
+    }
+    else if (layout == CALL_MINIMUM) {
+      faces(app, c, r, ground);
+    }
+    else if (anyone) {
+      div(key(id("stage-tiles")), absolute, left(0), top(0), size(full)) {
+        tiles(app, c, &st,
+              xywh(TILES_SIDE, TILES_TOP, wide - 2 * TILES_SIDE,
+                   tall - TILES_TOP - TILES_FOOT));
       }
     }
 
-    // why discord refused or ended a stream.
-    if (app->session->voice_channel_id == c->id &&
-        session_stream_error(app->session)) {
-      text(session_stream_error(app->session), flex_shrink_0, self_center,
-           pb(3), text_size(px(14)), line_height(px(18)),
-           text_color(k->critical_text));
+    if (hides && st.shown > 0) {
+      shade(r, false, st.shown);
+      shade(r, true, st.shown);
     }
 
-    controls(app, c);
+    div(key(id("stage-top")), absolute, left(0), right(0), top(px(-away)),
+        flex, flex_col) {
+      faded(st.shown) {
+        chat_header(app, c, true);
+      }
+    }
+
+    div(key(id("stage-foot")), absolute, left(0), right(0),
+        bottom(px(TRAY_EDGE - away)), flex, flex_col, items_center, gap(3),
+        px(px(TRAY_EDGE)), text_size(px(14)), line_height(px(18))) {
+      faded(st.shown) {
+        // why discord refused or ended a stream.
+        if (st.here_now && session_stream_error(s)) {
+          text(session_stream_error(s), max_w(full), truncate,
+               text_color(k->critical_text));
+        }
+
+        div(flex, items_center, w(full)) {
+          div(flex, items_center, gap(5), flex_1, min_w(0)) {
+            // a private call with pictures gives its chat away, and takes
+            // it back.
+            if (direct && hides) {
+              bool hidden = full || layout == CALL_NO_CHAT;
+
+              chat = edge_button(app, id("stage-chat"),
+                                 hidden ? CIVUE_ICON(mingcute, up_fill)
+                                        : CIVUE_ICON(mingcute, down_fill),
+                                 hidden ? "Show Chat" : "Hide Chat", nullptr);
+            }
+
+            if (!direct && hides &&
+                store_can(store, c, PERM_CREATE_INSTANT_INVITE)) {
+              invite = edge_button(app, id("stage-invite"),
+                                   CIVUE_ICON(mingcute, user_add_fill),
+                                   "Invite", &invite_at);
+            }
+          }
+
+          div(flex, items_center, justify_center, gap(3), flex_shrink_0) {
+            if (st.here_now) {
+              tray(app, c, &sound, &camera, &share, &board);
+            }
+            else if (direct) {
+              tray_outside(app, c);
+            }
+          }
+
+          div(flex, items_center, justify_end, gap(5), flex_1, min_w(0)) {
+            if (hides && heard != 0) {
+              loud = edge_button(app, id("stage-volume"),
+                                 CIVUE_ICON(mingcute, volume_fill),
+                                 heard_screen ? "Stream Volume" : "User Volume",
+                                 &loud_at);
+            }
+
+            if (hides) {
+              whole = edge_button(
+                app, id("stage-full"),
+                full ? CIVUE_ICON(mingcute, fullscreen_exit_fill)
+                     : CIVUE_ICON(mingcute, fullscreen_fill),
+                full ? "Exit Full Screen" : "Full Screen", nullptr);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (st.here_now) {
+    sound_menu(app, sound);
+    camera_menu(app, camera);
+    share_menu(app, share);
+    volume_menu(app, c);
+    board_menu(app, c, board);
+  }
+
+  if (app->invite_from_call) {
+    invite_card(app, invite_at, true);
+  }
+
+  if (invite) {
+    bool open = app->popover == POPOVER_INVITE && app->invite_from_call;
+
+    app->popover = open ? POPOVER_NONE : POPOVER_INVITE;
+    app->invite_copied = false;
+    app->invite_from_call = true;
+    session_create_invite(s, c->guild_id);
+  }
+
+  if (loud) {
+    bool open = app->popover == POPOVER_VOICE_VOLUME &&
+                app->volume_user == heard && app->volume_screen == heard_screen;
+
+    app->popover = open ? POPOVER_NONE : POPOVER_VOICE_VOLUME;
+    app->volume_user = heard;
+    app->volume_screen = heard_screen;
+    // the card's right side under the button's.
+    app->volume_anchor = loud_at;
+    app->volume_anchor.x0 = loud_at.x1 - MENU_WIDTH;
+  }
+
+  if (full && app->popover == POPOVER_NONE &&
+      civue_key_pressed(ui, CIVUE_KEY_ESCAPE)) {
+    whole = true;
+  }
+
+  if (chat) {
+    // out of the whole window, the chat comes back under the call.
+    app->call_no_chat = full ? false : !app->call_no_chat;
+
+    if (full) {
+      full_leave(app);
+    }
+  }
+  else if (whole && full) {
+    full_leave(app);
+  }
+  else if (whole) {
+    full_enter(app, c);
   }
 }
