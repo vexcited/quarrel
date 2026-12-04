@@ -29,6 +29,17 @@ bool h264_next(const uint8_t *data, size_t len, size_t *at,
 // leaves the bytes this reads in the clear.
 [[gnu::pure]] bool h264_begins(const uint8_t *payload, size_t len);
 
+// the most h264_restrict adds to a picture.
+constexpr size_t H264_RESTRICT_ROOM = 64;
+
+// copies a picture with its sps saying that no picture is held back for a
+// later one. discord's clients write any other sps again as they receive
+// it, before they open what was sealed end to end, and the seal does not
+// fit a picture whose bytes moved. gives the length written, 0 when `cap`
+// is short.
+size_t h264_restrict(const uint8_t *data, size_t len, uint8_t *out,
+                     size_t cap);
+
 // cuts a picture into payloads of `most` bytes at most, each given to
 // `emit` with whether it is the picture's last.
 void h264_packetize(const uint8_t *data, size_t len, size_t most,

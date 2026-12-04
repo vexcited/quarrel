@@ -97,8 +97,8 @@ struct VideoOut {
 
   // the encoder's thread.
   uint16_t sequence;
-  uint8_t *sealed;
-  size_t sealed_cap;
+  uint8_t *restricted, *sealed;
+  size_t restricted_cap, sealed_cap;
   uint32_t timestamp, burst;
   atomic_uint packets, bytes;
 
@@ -152,6 +152,7 @@ void video_out_free(VideoOut *o) {
   video_encoder_free(o->encoder);
   pthread_mutex_destroy(&o->lock);
   free(o->history);
+  free(o->restricted);
   free(o->sealed);
   free(o);
 }
@@ -189,18 +190,34 @@ static void emit(void *ctx, const uint8_t *payload, size_t len, bool last) {
   }
 }
 
-static void on_encoded(void *ctx, const uint8_t *data, size_t len,
-                       uint64_t time, bool) {
-  VideoOut *o = ctx;
-  size_t cap = o->link.sealed_size(o->link.ctx, len);
-
-  if (cap > o->sealed_cap) {
-    free(o->sealed);
-    o->sealed = malloc(cap);
-    o->sealed_cap = o->sealed != nullptr ? cap : 0;
+// room for `need` bytes, what it held being of no use anymore.
+static bool room(uint8_t **bytes, size_t *cap, size_t need) {
+  if (need > *cap) {
+    free(*bytes);
+    *bytes = malloc(need);
+    *cap = *bytes != nullptr ? need : 0;
   }
 
-  size_t n = o->sealed != nullptr
+  return *bytes != nullptr;
+}
+
+static void on_encoded(void *ctx, const uint8_t *data, size_t len,
+                       uint64_t time, bool keyframe) {
+  VideoOut *o = ctx;
+
+  // only a keyframe comes with an sps.
+  if (keyframe &&
+      room(&o->restricted, &o->restricted_cap, len + H264_RESTRICT_ROOM)) {
+    size_t n = h264_restrict(data, len, o->restricted, o->restricted_cap);
+
+    if (n != 0) {
+      data = o->restricted;
+      len = n;
+    }
+  }
+
+  size_t cap = o->link.sealed_size(o->link.ctx, len);
+  size_t n = room(&o->sealed, &o->sealed_cap, cap)
                ? o->link.seal(o->link.ctx, o->ssrc, data, len, o->sealed,
                               o->sealed_cap)
                : 0;
