@@ -15,7 +15,7 @@ Quarrel is C2y, it builds with clang 22 or later.
 
 ### macOS
 
-- Video in calls is H.264 through VideoToolbox. Screens and windows are shared through ScreenCaptureKit, with the system's own picker and what they play.
+- Video in calls is H.264 through VideoToolbox. Screens and windows are shared through ScreenCaptureKit, with what they play. Quarrel lists them itself once it is allowed to record the screen, and the system's own picker remains as another way to choose.
 
 ### Linux
 
